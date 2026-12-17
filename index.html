@@ -45,8 +45,10 @@
       };
       window.AuthReady = true;
       try {
-        firebase.initializeApp(firebaseConfig);
-        window._db = firebase.firestore();
+        // Eigener Name = eigener Anmelde-Speicher. Das Gipsplattenlager liegt unter derselben Adresse
+        // und nutzt den Standard-Speicher; sonst melden sich die beiden Apps gegenseitig ab.
+        window.PE_APP = firebase.initializeApp(firebaseConfig, 'pe-kalender-geraet');
+        window._db = window.PE_APP.firestore();
         // Spart Lesevorgänge: Daten bleiben auf dem Gerät, beim Wiederöffnen werden nur Änderungen geladen
         window._db.enablePersistence({ synchronizeTabs: true }).catch(function(){});
         window.FirebaseReady = true;
@@ -1291,7 +1293,7 @@ function MonteurBillingModal({ team, onClose }) {
 // ANMELDUNG — Codes prüft nur der Server (Cloud Function "anmelden").
 // Danach bleibt das Gerät angemeldet, bis man sich abmeldet oder der Admin es sperrt.
 // ============================================================
-const serverAufruf = (name, daten) => firebase.app().functions('europe-west1').httpsCallable(name)(daten).then(r => r.data);
+const serverAufruf = (name, daten) => window.PE_APP.functions('europe-west1').httpsCallable(name)(daten).then(r => r.data);
 
 function geraeteName() {
     const u = navigator.userAgent;
@@ -1303,7 +1305,7 @@ function geraeteName() {
 async function geraetAbmelden() {
     try { await serverAufruf('pushRegistrieren', { token: null }); } catch (e) {}
     try { if (window.montageAbmelden) await window.montageAbmelden(); } catch (e) {}
-    try { await firebase.auth().signOut(); } catch (e) {}
+    try { await window.PE_APP.auth().signOut(); } catch (e) {}
     try { localStorage.removeItem('pe_geraet'); } catch (e) {}
     // Zwischengespeicherte Aufträge vom Gerät löschen
     try { await window._db.terminate(); await window._db.clearPersistence(); } catch (e) {}
@@ -1316,7 +1318,7 @@ async function pushEinschalten(test) {
     if (erlaubnis !== 'granted') throw new Error('Benachrichtigungen sind für diese App blockiert. Bitte in den Handy-Einstellungen erlauben.');
     const registration = await navigator.serviceWorker.register('push-sw.js');
     await navigator.serviceWorker.ready;
-    const token = await firebase.messaging().getToken({ vapidKey: window.PE_PUSH_KEY, serviceWorkerRegistration: registration });
+    const token = await window.PE_APP.messaging().getToken({ vapidKey: window.PE_PUSH_KEY, serviceWorkerRegistration: registration });
     if (!token) throw new Error('Das Handy hat keine Push-Adresse geliefert.');
     await serverAufruf('pushRegistrieren', { token, test: !!test });
 }
@@ -1396,7 +1398,7 @@ function Anmeldung() {
     return <CodeFeld key="code" titel="PE Kalender" untertitel="Gruppencode eingeben" onCode={async (code) => {
         try {
             const r = await serverAufruf('anmelden', { gate, code, geraet: geraeteName() });
-            await firebase.auth().signInWithCustomToken(r.token);
+            await window.PE_APP.auth().signInWithCustomToken(r.token);
         } catch (e) {
             if (e.code === 'functions/permission-denied') { setTimeout(() => setGate(null), 1800); throw new Error('Code falsch. Bitte nochmals beginnen.'); }
             if (e.code === 'functions/internal' || e.code === 'functions/unavailable') throw new Error('Keine Verbindung zum Server.');
@@ -1468,7 +1470,7 @@ function NachrichtModal({ teams, onClose }) {
 function GeraeteModal({ onClose }) {
     const [liste, setListe] = useState(null);
     const [fehler, setFehler] = useState('');
-    const ich = (firebase.auth().currentUser || {}).uid;
+    const ich = (window.PE_APP.auth().currentUser || {}).uid;
     const laden = () => window._db.collection('geraete').get({ source: 'server' }).then(s => setListe(s.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.gesperrt)
         .sort((a, b) => (a.teamName || '').localeCompare(b.teamName || '') || (b.erstelltAt || '').localeCompare(a.erstelltAt || '')))).catch(e => setFehler(e.message));
     useEffect(() => { laden(); }, []);
@@ -4319,11 +4321,11 @@ function App() {
     const [voiceJumpTarget, setVoiceJumpTarget] = useState(null);
 
     // Das Gerät bleibt angemeldet. Alte Sitzungen mit dem gemeinsamen Konto gelten hier nicht mehr.
-    useEffect(()=>firebase.auth().onIdTokenChanged(async(user)=>{
+    useEffect(()=>window.PE_APP.auth().onIdTokenChanged(async(user)=>{
         if(!user){setKonto(null);return;}
         try{
             const {claims}=await user.getIdTokenResult();
-            if(claims.rolle!=='admin'&&claims.rolle!=='team'){await firebase.auth().signOut();return;}
+            if(claims.rolle!=='admin'&&claims.rolle!=='team'){await window.PE_APP.auth().signOut();return;}
             const neu={uid:user.uid,rolle:claims.rolle,teamId:claims.teamId||null};
             try{localStorage.setItem('pe_geraet',JSON.stringify(neu));}catch(e){}
             setKonto(k=>k&&k.uid===user.uid?k:neu);

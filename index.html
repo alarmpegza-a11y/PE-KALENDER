@@ -16,11 +16,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
     <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
-    <script src="https://unpkg.com/@babel/standalone@7.29.7/babel.min.js"></script>
     <script src="https://unpkg.com/lucide@1.20.0"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
 
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
@@ -69,15 +65,79 @@
           // 30 Minuten offen, damit Ansichtswechsel nicht alles neu laden (spart Lesevorgänge).
           const _shared = {};
           const KEEP_MS = 30 * 60 * 1000;
+
+          // ── Sofort-Anzeige ──
+          // War die App im Hintergrund, kappt das Handy die Verbindung, und Firebase merkt das erst spät.
+          // Darum beim Öffnen: aktuelle Aufträge direkt holen (ohne Fotos, ca. 0,2 s) und die Verbindung erneuern.
+          // Das Direkt-Ergebnis gilt nur, bis die normale Live-Abfrage wieder auf dem neusten Stand ist.
+          const FELDER = ['id','customer','address','auftragsNr','memo','deliveryDate','endDate','isMultiDay','entryType','calType','target','createdAt','updatedAt','changeInfo','isDone','doneAt','isProv','isDringend','isUmbau','customStartLabel','isBilled','billedAt','monteurBilled','monteurBilledAt','isBlocked','blockReason','blockedAt','moveRequested','hasAbnahme','fehlerIntern','weiterVerrechnen','fromStandby','fromMontageManager','mmBillingOnly'];
+          const wert = v => 'stringValue' in v ? v.stringValue : 'booleanValue' in v ? v.booleanValue : 'integerValue' in v ? Number(v.integerValue) : 'doubleValue' in v ? v.doubleValue : null;
+          function liefern(s) {
+            let docs = s.docs || [];
+            const x = s.direkt;
+            if (x) {
+              const rest = new Map(x.docs);
+              docs = docs.map(d => {
+                if (d.wartet || x.eigene.has(d.id)) { rest.delete(d.id); return d; } // eigene Änderungen haben Vorrang
+                const n = rest.get(d.id); rest.delete(d.id);
+                if (n) return { ...d, data: () => ({ ...d.data(), ...n }) };
+                return String(d.data().deliveryDate || '') >= x.ab ? null : d;       // inzwischen gelöscht oder verschoben
+              }).filter(Boolean).concat([...rest].map(([id, n]) => ({ id, data: () => ({ ...n }) })));
+            }
+            s.last = { docs };
+            s.subs.forEach(sub => { try { sub.cb(s.last); } catch (e) { console.error(e); } });
+          }
+          async function direktLaden(col) {
+            const user = window.PE_APP.auth().currentUser, start = Date.now();
+            if (!user || !col.startsWith('teams_cal_')) return;
+            const ab = new Date(start - 21 * 86400000).toISOString().slice(0, 10);
+            const abbruch = new AbortController(), uhr = setTimeout(() => abbruch.abort(), 10000);
+            try {
+              const r = await fetch('https://firestore.googleapis.com/v1/projects/' + firebaseConfig.projectId + '/databases/(default)/documents:runQuery', {
+                method: 'POST', signal: abbruch.signal, headers: { Authorization: 'Bearer ' + await user.getIdToken(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({ structuredQuery: { from: [{ collectionId: col }], select: { fields: FELDER.map(f => ({ fieldPath: f })) },
+                  where: { fieldFilter: { field: { fieldPath: 'deliveryDate' }, op: 'GREATER_THAN_OR_EQUAL', value: { stringValue: ab } } } } }) });
+              if (!r.ok) throw new Error('Direktabruf ' + r.status);
+              const zeilen = await r.json(), s = _shared[col];
+              if (!s || s.frischAm >= start) return; // die Live-Abfrage war schneller
+              s.direkt = { ab, eigene: new Set(), docs: new Map(zeilen.filter(z => z.document).map(z => [z.document.name.split('/').pop(), Object.fromEntries(Object.entries(z.document.fields || {}).map(([k, v]) => [k, wert(v)]))])) };
+              liefern(s);
+            } catch (e) { console.warn('Direktabruf nicht möglich:', e.message); } finally { clearTimeout(uhr); }
+          }
+          let frischtAuf = false, zuletztAufgefrischt = 0, verborgenSeit = 0;
+          async function auffrischen() {
+            if (frischtAuf || Date.now() - zuletztAufgefrischt < 3000 || !window.PE_APP.auth().currentUser) return;
+            frischtAuf = true; zuletztAufgefrischt = Date.now();
+            Object.keys(_shared).filter(c => _shared[c].subs.size).forEach(direktLaden);
+            try { await db.disableNetwork(); } catch (e) {}
+            try { await db.enableNetwork(); } catch (e) {}
+            frischtAuf = false;
+          }
+          document.addEventListener('visibilitychange', () => {
+            if (document.hidden) { verborgenSeit = Date.now(); return; }
+            if (verborgenSeit && Date.now() - verborgenSeit > 4000) auffrischen();
+          });
+          window.addEventListener('pageshow', e => { if (e.persisted) auffrischen(); });
+          window.addEventListener('online', auffrischen);
+          if (navigator.serviceWorker) navigator.serviceWorker.addEventListener('message', e => {
+            if (e.data === 'pe-geoeffnet') auffrischen();
+            // App ist offen, aber der angekündigte Auftrag noch nicht da: Verbindung hängt
+            if (e.data === 'pe-push') { const t = Date.now(); setTimeout(() => { if (!document.hidden && !Object.values(_shared).some(s => s.frischAm > t - 10000)) auffrischen(); }, 1200); }
+          });
           function onSnapshot(ref, callback, errorCallback) {
             const col = ref._col;
             let s = _shared[col];
             if (!s) {
-              s = _shared[col] = { subs: new Set(), last: null, unsub: null, timer: null };
-              s.unsub = db.collection(col).onSnapshot(snap => {
-                const docs = snap.docs.map(d => ({ id: d.id, data: () => ({ ...d.data() }) }));
-                s.last = { docs };
-                s.subs.forEach(sub => { try { sub.cb(s.last); } catch (e) { console.error(e); } });
+              s = _shared[col] = { subs: new Set(), last: null, unsub: null, timer: null, docs: null, direkt: null, frischAm: 0 };
+              direktLaden(col);
+              s.unsub = db.collection(col).onSnapshot({ includeMetadataChanges: true }, snap => {
+                const frisch = !snap.metadata.fromCache, hatteDirekt = !!s.direkt, erste = !s.docs;
+                const neu = erste ? [] : snap.docChanges();
+                if (frisch) { s.frischAm = Date.now(); s.direkt = null; }
+                else if (s.direkt) neu.forEach(c => { s.direkt.docs.delete(c.doc.id); s.direkt.eigene.add(c.doc.id); });
+                s.docs = snap.docs.map(d => ({ id: d.id, wartet: d.metadata.hasPendingWrites, data: () => ({ ...d.data() }) }));
+                if (!erste && !neu.length && !(frisch && hatteDirekt)) return; // nur Verbindungsstatus geändert
+                liefern(s);
               }, err => {
                 let handled = false;
                 s.subs.forEach(sub => { if (sub.err) { handled = true; try { sub.err(err); } catch (e) {} } });
@@ -304,7 +364,7 @@
 <body>
 <div id="root"></div>
 
-<script type="text/babel">
+<script type="text/babel" id="app-quelle">
 const { useState, useEffect, useMemo, useRef, memo, useCallback } = React;
 
 
@@ -4686,6 +4746,41 @@ function App() {
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+<script>
+// App-Start: Der Quelltext oben wird nur EINMAL pro Version übersetzt und das Ergebnis auf dem Gerät gespeichert.
+// Jede Änderung am Quelltext wird automatisch erkannt, es ist nichts weiter zu tun.
+(async function () {
+  var BABEL = 'https://unpkg.com/@babel/standalone@7.29.7/babel.min.js';
+  var SPAETER = ['https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+    'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js'];
+  var lade = function (src) { return new Promise(function (ok, fehler) { var e = document.createElement('script'); e.src = src; e.onload = ok; e.onerror = function () { fehler(new Error('Nicht geladen: ' + src)); }; document.head.appendChild(e); }); };
+  var quelle = document.getElementById('app-quelle').textContent;
+  var modern = true; try { new Function('var a = {}; return a?.b ?? 1;'); } catch (e) { modern = false; }
+  var h1 = 5381, h2 = 52711; for (var i = 0; i < quelle.length; i++) { var c = quelle.charCodeAt(i); h1 = (h1 * 33) ^ c; h2 = (h2 * 31) ^ c; }
+  var schluessel = 'app-code/v1-' + (modern ? 'm' : 'a') + '-' + quelle.length + '-' + (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
+  var code = null, ablage = null;
+  try { ablage = await caches.open('pe-kalender-app'); var alt = await ablage.match(schluessel); if (alt) code = await alt.text(); } catch (e) {}
+  if (!code) {
+    try {
+      await lade(BABEL);
+      if (window.Babel.disableScriptTags) window.Babel.disableScriptTags();
+      code = '"use strict";\n' + window.Babel.transform(quelle, { presets: modern ? ['react'] : ['react', 'env'] }).code;
+    } catch (e) {
+      console.error(e);
+      document.getElementById('root').innerHTML = '<div style="padding:40px 24px;text-align:center;color:#cbd5e1;font-weight:700">Die App konnte nicht geladen werden. Bitte Internet prüfen.<br><br><button onclick="location.reload()" style="background:#6366f1;color:#fff;border:0;border-radius:12px;padding:13px 24px;font-weight:800">Neu laden</button></div>';
+      return;
+    }
+    if (ablage) try {
+      (await ablage.keys()).forEach(function (k) { ablage.delete(k); });
+      await ablage.put(schluessel, new Response(code, { headers: { 'Content-Type': 'text/javascript' } }));
+    } catch (e) {}
+  }
+  var e = document.createElement('script'); e.textContent = code; document.body.appendChild(e);
+  // PDF und Excel braucht niemand in der ersten Sekunde
+  setTimeout(function () { SPAETER.reduce(function (p, src) { return p.then(function () { return lade(src); }).catch(function (f) { console.error(f); }); }, Promise.resolve()); }, 1500);
+})();
 </script>
 </body>
 </html>

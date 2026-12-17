@@ -1301,11 +1301,48 @@ function PapierPruefung({ teams, rechnungen }) {
     </>;
 }
 
+// Erledigte Aufträge ohne Rechnung, nur bei Gruppen mit eingeschalteter Kontrolle. null = lädt noch
+function useOffeneAuftraege(teams) {
+    const [daten, setDaten] = useState({});
+    const an = teams.filter(t => t.rechnungskontrolle).map(t => t.id).sort().join(',');
+    useEffect(() => {
+        setDaten({});
+        const ab = an.split(',').filter(Boolean).map(id => window._db.collection('teams_cal_' + id).where('isDone', '==', true).onSnapshot(
+            s => setDaten(d => ({ ...d, [id]: s.docs.map(x => ({ ...x.data(), id: x.id })).filter(e => !e.isBilled && !e.monteurBilled).sort((a, b) => (a.deliveryDate || '').localeCompare(b.deliveryDate || '')) })),
+            e => { console.error(e); setDaten(d => ({ ...d, [id]: 'fehler' })); }));
+        return () => ab.forEach(f => f());
+    }, [an]);
+    return daten;
+}
+
+function OffeneAuftraege({ team, liste }) {
+    const [offen, setOffen] = useState(true);
+    return (
+        <div style={{background:'#1e293b',border:'1px solid #334155',borderRadius:14,padding:16,flexShrink:0}}>
+            <button onClick={() => setOffen(!offen)} aria-expanded={offen} style={{background:'none',border:'none',color:'#fff',fontSize:16,fontWeight:900,padding:0,cursor:'pointer',textAlign:'left',fontFamily:'inherit'}}>{offen ? '▾' : '▸'} {team.name} <span style={{color:'#fbbf24',fontSize:13,fontWeight:800}}>{Array.isArray(liste) ? anzahlAuftraege(liste.length) + ' offen' : ''}</span></button>
+            {!liste && <div style={{color:'#94a3b8',fontSize:13,marginTop:8}}>Wird geladen…</div>}
+            {liste === 'fehler' && <div role="alert" style={{color:'#f87171',fontSize:13,marginTop:8}}>Aufträge konnten nicht geladen werden. Bitte neu öffnen.</div>}
+            {Array.isArray(liste) && offen && <div style={{display:'flex',flexDirection:'column',gap:6,marginTop:10}}>
+                {!liste.length && <div style={{color:'#94a3b8',fontSize:13}}>Alle erledigten Aufträge sind abgerechnet.</div>}
+                {liste.map(a => (
+                    <div key={a.id} style={{background:'#0f172a',borderRadius:8,padding:'8px 12px',borderLeft:'3px solid #fbbf24'}}>
+                        <div style={{fontSize:13,fontWeight:700}}>{a.customer} <span style={{color:'#94a3b8',fontWeight:400}}>· {formatDate(a.deliveryDate)} · {cleanAuftragsNr(a.auftragsNr) || 'ohne Nummer'}</span></div>
+                        {a.address && <div style={{color:'#94a3b8',fontSize:12}}>{a.address}</div>}
+                    </div>
+                ))}
+            </div>}
+        </div>
+    );
+}
+
 function RechnungenModal({ teams, rechnungen, onClose }) {
     const [tab, setTab] = useState('offen');
     const [fehler, setFehler] = useState('');
     const offen = rechnungen.filter(r => r.status === 'eingereicht'), geprueft = rechnungen.filter(r => r.status !== 'eingereicht');
     const sortiert = teams.slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    const auftraege = useOffeneAuftraege(teams), kontrolliert = sortiert.filter(t => t.rechnungskontrolle);
+    const anzahlOffen = kontrolliert.reduce((n, t) => n + (Array.isArray(auftraege[t.id]) ? auftraege[t.id].length : 0), 0);
+    const titel = (t) => <div style={{fontSize:14,fontWeight:800,color:'#93c5fd',marginTop:6}}>{t}</div>;
     const schalten = async (t) => {
         const an = !t.rechnungskontrolle;
         if (!confirm(an ? `Rechnungskontrolle für „${t.name}“ einschalten?\n\nDie Gruppe kann dann nur noch über die App Rechnungen einreichen.` : `Rechnungskontrolle für „${t.name}“ ausschalten?`)) return;
@@ -1314,7 +1351,7 @@ function RechnungenModal({ teams, rechnungen, onClose }) {
     };
     const leer = (t) => <div style={{color:'#94a3b8',fontSize:14,padding:'30px 0',textAlign:'center'}}>{t}</div>;
     const karten = (l) => l.map(r => <RechnungKarte key={r.id + r.status} r={r}/>);
-    const T = [['offen', `Zu prüfen (${offen.length})`], ['geprueft', 'Geprüft'], ['papier', 'Papierrechnung prüfen'], ['gruppen', 'Gruppen']];
+    const T = [['offen', `Zu prüfen (${offen.length + anzahlOffen})`], ['geprueft', 'Geprüft'], ['papier', 'Papierrechnung prüfen'], ['gruppen', 'Gruppen']];
     return (
         <div style={{position:'fixed',inset:0,background:'#0f172a',zIndex:400,color:'#fff',display:'flex',flexDirection:'column'}}>
             <div style={{borderBottom:'1px solid #1e293b',padding:'16px 20px 0'}}><div style={{maxWidth:800,margin:'0 auto'}}>
@@ -1327,7 +1364,12 @@ function RechnungenModal({ teams, rechnungen, onClose }) {
                 </div>
             </div></div>
             <div style={{flex:1,overflowY:'auto',padding:20}}><div style={{maxWidth:800,margin:'0 auto',display:'flex',flexDirection:'column',gap:12}}>
-                {tab === 'offen' && (offen.length ? karten(offen) : leer('Keine Rechnungen zu prüfen.'))}
+                {tab === 'offen' && <>
+                    {titel(`Eingereichte Rechnungen (${offen.length})`)}
+                    {offen.length ? karten(offen) : <div style={{color:'#94a3b8',fontSize:14}}>Noch keine Rechnung eingereicht.</div>}
+                    {titel(`Erledigt, noch keine Rechnung (${anzahlOffen})`)}
+                    {kontrolliert.length ? kontrolliert.map(t => <OffeneAuftraege key={t.id} team={t} liste={auftraege[t.id]}/>) : <div style={{color:'#94a3b8',fontSize:14}}>Die Rechnungskontrolle ist noch bei keiner Gruppe eingeschaltet (Register „Gruppen“).</div>}
+                </>}
                 {tab === 'geprueft' && (geprueft.length ? karten(geprueft) : leer('Noch keine geprüften Rechnungen.'))}
                 {tab === 'papier' && <PapierPruefung teams={sortiert} rechnungen={rechnungen}/>}
                 {tab === 'gruppen' && <>
@@ -2017,7 +2059,7 @@ function BillingModal({ teams, rechnungen, onClose }) {
         if(r){alert(`Dieser Auftrag gehört zur Rechnung ${r.freigabeNr}. Bitte unter „Rechnungen“ die Freigabe zurücknehmen.`);return;}
         if(!confirm(`"${e.customer}" wieder als offen markieren?`))return;
         const{db,doc,updateDoc}=window.FirebaseSDK;const t=teams.find(x=>x.id===e.teamId);
-        await updateDoc(doc(db,`teams_cal_${e.teamId}`,e.id),{isBilled:false,billedAt:null,...(t&&t.rechnungskontrolle?{monteurBilled:false,monteurBilledAt:null}:{})});
+        await updateDoc(doc(db,`teams_cal_${e.teamId}`,e.id),{isBilled:false,billedAt:null,...(t&&t.rechnungskontrolle?{monteurBilled:false,monteurBilledAt:null,reNr:null,reFreigabe:null}:{})});
     };
     const deleteEntry=async(e)=>{if(!confirm(`"${e.customer}" löschen?`))return;const{db,doc,deleteDoc}=window.FirebaseSDK;await deleteDoc(doc(db,`teams_cal_${e.teamId}`,e.id));};
     const exportPDF=()=>{const el=document.getElementById('admin-billing-pdf-content');if(!el)return;html2pdf().set({margin:8,filename:`Fertigmontage_${currentTeam?.name||'Export'}_${new Date().toLocaleDateString('de-DE')}.pdf`,image:{type:'jpeg',quality:0.98},html2canvas:{scale:2,useCORS:true,allowTaint:true,backgroundColor:'#ffffff'},jsPDF:{unit:'mm',format:'a4',orientation:'landscape'}}).from(el).save();};

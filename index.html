@@ -25,26 +25,14 @@
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-functions-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-messaging-compat.js"></script>
 
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700;800;900&family=DM+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
 
     <script>
-      // ============================================================
-      // ZUGANGSCODE (STUFE 1) — für alle Monteure gleich: 3161
-      // Erst nach korrekter Eingabe meldet sich die App bei Firebase an.
-      // Das echte Firebase-Passwort dahinter ist länger (Firebase
-      // verlangt mind. 6 Zeichen) — die Monteure tippen weiterhin nur
-      // die 4 Ziffern 3161 ein, den Rest erledigt die App im Hintergrund.
-      // Das Konto muss in der Firebase-Konsole angelegt werden.
-      // MONTAGE_PE_LOGIN meldet diese App bei Urims Firebase-Projekt an,
-      // damit "An Urim senden" funktioniert (Montage-PE1 verlangt seit
-      // der Härtung eine echte Anmeldung, keine anonyme/keine).
-      // ============================================================
-      window.PE_KALENDER_GATE = {
-        pin: "3161",
-        email: "zugang@pe-intern.local",
-        password: "PE-Zugang-3161x"
-      };
+      // Die Codes prüft nur noch der Server. Hier stehen keine Zugangsdaten zum Kalender mehr.
+      window.PE_PUSH_KEY = "BDQATBYrnaadSocf7DDdG4ddNy-Q3uDwhSsrOY0RcneDthRgf3V1prVW3H8NPQJedpY8ltOHteU2nmIbAh85YLc"; // öffentlicher Web-Push-Schlüssel aus der Firebase-Konsole
       const MONTAGE_PE_LOGIN  = { email: "zugang-montage@pe-intern.local", password: "PE-Zugang-3161m" };
 
       const firebaseConfig = {
@@ -163,8 +151,12 @@
         };
         const montageApp = firebase.initializeApp(montagePeConfig, 'montage-pe');
         window._montageDb = montageApp.firestore();
-        montageApp.auth().signInWithEmailAndPassword(MONTAGE_PE_LOGIN.email, MONTAGE_PE_LOGIN.password)
-          .catch(function(err){ console.error('PE-Montage Anmeldung fehlgeschlagen:', err.message); });
+        // Nur der Admin sendet an PE-Montage; Gruppen melden sich dort nicht mehr an.
+        window.montageAnmelden = function() {
+          return montageApp.auth().signInWithEmailAndPassword(MONTAGE_PE_LOGIN.email, MONTAGE_PE_LOGIN.password)
+            .catch(function(err){ console.error('PE-Montage Anmeldung fehlgeschlagen:', err.message); });
+        };
+        window.montageAbmelden = function() { return montageApp.auth().signOut().catch(function(){}); };
         window.MontagePeReady = true;
         window.MontagePeSDK = {
           appId: 'montage-pe-a5f79',
@@ -314,7 +306,6 @@
 <script type="text/babel">
 const { useState, useEffect, useMemo, useRef, memo, useCallback } = React;
 
-const ADMIN_PIN = "8852";
 
 const CARD_COLORS = ['#cfe2ff','#d1e7dd','#f8d7da','#e2d9f3','#d0f4de','#fce4ec','#e8f5e9','#e3f2fd','#f3e5f5','#e0f7fa','#fde8d8','#d4edda'];
 const CARD_BORDER = ['#0d6efd','#198754','#dc3545','#6f42c1','#20c997','#e91e63','#4caf50','#2196f3','#9c27b0','#00bcd4','#f97316','#28a745'];
@@ -1297,114 +1288,211 @@ function MonteurBillingModal({ team, onClose }) {
 }
 
 // ============================================================
-// ZUGANGSCODE (STUFE 1) — gemeinsamer Code für alle Monteure
+// ANMELDUNG — Codes prüft nur der Server (Cloud Function "anmelden").
+// Danach bleibt das Gerät angemeldet, bis man sich abmeldet oder der Admin es sperrt.
 // ============================================================
-function GateScreen({ onSuccess }) {
+const serverAufruf = (name, daten) => firebase.app().functions('europe-west1').httpsCallable(name)(daten).then(r => r.data);
+
+function geraeteName() {
+    const u = navigator.userAgent;
+    const os = /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) ? 'iPad' : /Android/.test(u) ? 'Android' : /Windows/.test(u) ? 'Windows-PC' : /Mac/.test(u) ? 'Mac' : 'Gerät';
+    const br = /Edg\//.test(u) ? 'Edge' : /SamsungBrowser/.test(u) ? 'Samsung Internet' : /Firefox|FxiOS/.test(u) ? 'Firefox' : /Chrome|CriOS/.test(u) ? 'Chrome' : /Safari/.test(u) ? 'Safari' : 'Browser';
+    return os + ' · ' + br;
+}
+
+async function geraetAbmelden() {
+    try { await serverAufruf('pushRegistrieren', { token: null }); } catch (e) {}
+    try { if (window.montageAbmelden) await window.montageAbmelden(); } catch (e) {}
+    try { await firebase.auth().signOut(); } catch (e) {}
+    try { localStorage.removeItem('pe_geraet'); } catch (e) {}
+    // Zwischengespeicherte Aufträge vom Gerät löschen
+    try { await window._db.terminate(); await window._db.clearPersistence(); } catch (e) {}
+    location.reload();
+}
+
+const PUSH_MOEGLICH = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && !!window.PE_PUSH_KEY;
+async function pushEinschalten(test) {
+    const erlaubnis = await Notification.requestPermission();
+    if (erlaubnis !== 'granted') throw new Error('Benachrichtigungen sind für diese App blockiert. Bitte in den Handy-Einstellungen erlauben.');
+    const registration = await navigator.serviceWorker.register('push-sw.js');
+    await navigator.serviceWorker.ready;
+    const token = await firebase.messaging().getToken({ vapidKey: window.PE_PUSH_KEY, serviceWorkerRegistration: registration });
+    if (!token) throw new Error('Das Handy hat keine Push-Adresse geliefert.');
+    await serverAufruf('pushRegistrieren', { token, test: !!test });
+}
+
+function PushHinweis({ admin }) {
+    const [status, setStatus] = useState(() => !('Notification' in window) ? 'fehlt' : Notification.permission);
+    const [fehler, setFehler] = useState('');
+    const [laeuft, setLaeuft] = useState(false);
+    const iosOhneApp = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
+    // Die Push-Adresse kann sich ändern: bei jedem Start still erneuern
+    useEffect(() => { if (PUSH_MOEGLICH() && Notification.permission === 'granted') pushEinschalten().catch(e => { console.error(e); setFehler(e.message); }); }, []);
+    if (!window.PE_PUSH_KEY) return null;
+    if (status === 'granted' && !fehler) return null;
+    if (!iosOhneApp && !PUSH_MOEGLICH()) return null;
+    const an = async () => { setLaeuft(true); setFehler(''); try { await pushEinschalten(true); } catch (e) { const grund = (e.code ? e.code + ': ' : '') + e.message; serverAufruf('pushRegistrieren', { fehler: grund + ' | ' + geraeteName() + ' | App: ' + !!navigator.standalone }).catch(() => {}); setFehler(e.message); } setStatus('Notification' in window ? Notification.permission : 'fehlt'); setLaeuft(false); };
+    return (
+        <div style={{background:'#1e3a8a',color:'#fff',padding:'10px 14px',display:'flex',alignItems:'center',gap:12,flexWrap:'wrap',fontSize:13,fontWeight:600}}>
+            <span style={{flex:'1 1 200px'}}>{iosOhneApp ? '🔔 Für Benachrichtigungen: in Safari „Teilen“ → „Zum Home-Bildschirm“ und die App dort öffnen.' : (fehler || (admin ? '🔔 Nachrichten auch auf diesem Gerät bekommen?' : '🔔 Bei neuen Aufträgen benachrichtigt werden?'))}</span>
+            {!iosOhneApp && <button onClick={an} disabled={laeuft} style={{background:'#fff',color:'#1e3a8a',border:'none',borderRadius:8,padding:'9px 16px',fontSize:13,fontWeight:800,cursor:'pointer'}}>{laeuft ? 'Moment…' : 'Erlauben'}</button>}
+        </div>
+    );
+}
+
+function CodeFeld({ titel, untertitel, onCode }) {
     const [pin, setPin] = useState('');
     const [error, setError] = useState('');
-    const [checking, setChecking] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const senden = async () => {
+        if (busy || pin.length < 4) return;
+        setBusy(true); setError('');
+        try { await onCode(pin); } catch (e) { setError(e.message || 'Anmeldung fehlgeschlagen'); setPin(''); setBusy(false); return; }
+        setPin(''); setBusy(false);
+    };
     const handleAction = (val) => {
-        if (checking) return;
-        if (val === 'C') { setPin(''); setError(''); return; }
-        if (pin.length >= 4) return;
-        const np = pin + val;
-        setPin(np);
-        if (np.length === 4) {
-            const gate = window.PE_KALENDER_GATE || {};
-            if (np === gate.pin) {
-                setChecking(true);
-                firebase.auth().signInWithEmailAndPassword(gate.email, gate.password)
-                    .then(() => { onSuccess(); })
-                    .catch((err) => {
-                        console.error('Zugangscode-Anmeldung fehlgeschlagen:', err.message);
-                        setChecking(false);
-                        setError('Zugang fehlgeschlagen');
-                        setTimeout(() => { setPin(''); setError(''); }, 1200);
-                    });
-            } else {
-                setError('Falscher Code');
-                setTimeout(() => { setPin(''); setError(''); }, 1000);
-            }
-        }
+        if (busy) return;
+        if (val === 'OK') { senden(); return; }
+        setError('');
+        if (val === 'C') { setPin(''); return; }
+        setPin(p => p.length >= 10 ? p : p + val);
     };
     useEffect(()=>{
         const onKey=(ev)=>{
-            if(checking)return;
-            if(ev.key>='0'&&ev.key<='9'){ev.preventDefault();handleAction(parseInt(ev.key));}
-            else if(ev.key==='Backspace'){ev.preventDefault();setPin(p=>p.slice(0,-1));setError('');}
-            else if(ev.key==='Escape'){ev.preventDefault();setPin('');setError('');}
+            if(ev.key>='0'&&ev.key<='9'){ev.preventDefault();handleAction(ev.key);}
+            else if(ev.key==='Enter'){ev.preventDefault();handleAction('OK');}
+            else if(ev.key==='Backspace'){ev.preventDefault();if(!busy)setPin(p=>p.slice(0,-1));}
+            else if(ev.key==='Escape'){ev.preventDefault();handleAction('C');}
         };
         window.addEventListener('keydown',onKey);
         return ()=>window.removeEventListener('keydown',onKey);
-    },[pin,checking]);
+    },[pin,busy]);
+    const bereit = pin.length >= 4 && !busy;
     return (
         <div style={{minHeight:'100vh',background:'#030712',display:'flex',alignItems:'center',justifyContent:'center',padding:24}}>
             <div style={{width:'100%',maxWidth:340,textAlign:'center'}}>
-                <div style={{marginBottom:48}}>
-                    <div style={{width:80,height:80,background:'linear-gradient(135deg,#0ea5e9,#6366f1)',borderRadius:24,display:'flex',alignItems:'center',justifyContent:'center',margin:'0 auto 24px',boxShadow:'0 20px 40px rgba(14,165,233,0.3)'}}><Icon name="lock" size={40} className="text-white"/></div>
-                    <h1 style={{fontSize:22,fontWeight:900,letterSpacing:-1,color:'#fff',fontStyle:'italic',textTransform:'uppercase',margin:'0 0 8px'}}>PE-MONTAGE</h1>
-                    <p style={{color:'#475569',margin:0,fontWeight:700,letterSpacing:'0.2em',fontSize:10,textTransform:'uppercase'}}>Zugangscode</p>
+                <div style={{marginBottom:40}}>
+                    <img src="icons/icon-192.png" alt="" width="80" height="80" style={{borderRadius:20,display:'block',margin:'0 auto 24px'}}/>
+                    <h1 style={{fontSize:26,fontWeight:900,color:'#fff',margin:'0 0 8px'}}>{titel}</h1>
+                    <p style={{color:'#94a3b8',margin:0,fontWeight:600,fontSize:13}}>{untertitel}</p>
                 </div>
-                <div style={{marginBottom:32}}>
-                    <div style={{display:'flex',justifyContent:'center',gap:16,marginBottom:16}}>
-                        {[0,1,2,3].map(i=><div key={i} style={{width:16,height:16,borderRadius:'50%',border:`2px solid ${pin.length>i?'#0ea5e9':'#1e293b'}`,background:pin.length>i?'#0ea5e9':'transparent',transition:'all 0.2s',transform:pin.length>i?'scale(1.2)':'scale(1)'}}></div>)}
+                <div style={{minHeight:64,marginBottom:16}}>
+                    <div aria-label={pin.length+' Ziffern eingegeben'} style={{display:'flex',justifyContent:'center',gap:12,marginBottom:14}}>
+                        {Array.from({length:Math.max(4,pin.length)},(_,i)=><div key={i} style={{width:14,height:14,borderRadius:'50%',border:`2px solid ${pin.length>i?'#6366f1':'#334155'}`,background:pin.length>i?'#6366f1':'transparent'}}></div>)}
                     </div>
-                    {checking&&<p style={{color:'#0ea5e9',fontSize:12,fontWeight:700,textTransform:'uppercase',letterSpacing:'0.1em'}}>Prüfe...</p>}
-                    {error&&<p style={{color:'#ef4444',fontSize:12,fontWeight:700,textTransform:'uppercase',letterSpacing:'0.1em'}}>{error}</p>}
+                    {(error||busy)&&<p role="status" style={{color:error?'#f87171':'#94a3b8',fontSize:13,fontWeight:700,margin:0}}>{error||'Wird geprüft…'}</p>}
                 </div>
                 <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:12}}>
-                    {[1,2,3,4,5,6,7,8,9,'C',0].map(n=>(<button key={n} disabled={checking} onClick={()=>handleAction(n)} style={{height:64,borderRadius:16,fontSize:20,fontWeight:700,border:n==='C'?'1px solid #334155':'1px solid #1e293b',cursor:checking?'not-allowed':'pointer',opacity:checking?0.5:1,transition:'all 0.1s',display:'flex',alignItems:'center',justifyContent:'center',background:n==='C'?'#1e293b':'#0f172a',color:n==='C'?'#94a3b8':'#fff'}} onMouseDown={e=>e.currentTarget.style.transform='scale(0.9)'} onMouseUp={e=>e.currentTarget.style.transform='scale(1)'}>{n}</button>))}
+                    {['1','2','3','4','5','6','7','8','9','C','0','OK'].map(n=>(<button key={n} onClick={()=>handleAction(n)} disabled={n==='OK'&&!bereit} style={{height:64,borderRadius:16,fontSize:20,fontWeight:700,border:'none',cursor:'pointer',background:n==='OK'?(bereit?'#16a34a':'#14532d'):n==='C'?'#450a0a':'#1e293b',color:n==='OK'&&!bereit?'#86efac80':'#fff'}}>{n}</button>))}
                 </div>
             </div>
         </div>
     );
 }
 
-// ============================================================
-// LOGIN
-// ============================================================
-function LoginScreen({ onLogin, teams }) {
-    const [pin, setPin] = useState('');
-    const [error, setError] = useState('');
-    const isFirebase = window.FirebaseReady;
-    const handleAction = (val) => {
-        if (val === 'C') { setPin(''); return; }
-        if (pin.length >= 4) return;
-        const np = pin + val;
-        setPin(np);
-        if (np.length === 4) {
-            if (np === ADMIN_PIN) { onLogin('admin'); return; }
-            const team = teams.find(t => t.pin === np);
-            if (team) onLogin('team', team);
-            else { setError('Falscher PIN'); setTimeout(() => { setPin(''); setError(''); }, 1000); }
+function Anmeldung() {
+    const [gate, setGate] = useState(null);
+    if (!gate) return <CodeFeld key="gate" titel="PE Kalender" untertitel="Zugangscode eingeben" onCode={async (c) => setGate(c)}/>;
+    return <CodeFeld key="code" titel="PE Kalender" untertitel="Gruppencode eingeben" onCode={async (code) => {
+        try {
+            const r = await serverAufruf('anmelden', { gate, code, geraet: geraeteName() });
+            await firebase.auth().signInWithCustomToken(r.token);
+        } catch (e) {
+            if (e.code === 'functions/permission-denied') { setTimeout(() => setGate(null), 1800); throw new Error('Code falsch. Bitte nochmals beginnen.'); }
+            if (e.code === 'functions/internal' || e.code === 'functions/unavailable') throw new Error('Keine Verbindung zum Server.');
+            throw e;
         }
+    }}/>;
+}
+
+function MitteilungenListe({ teamId }) {
+    const [liste, setListe] = useState([]);
+    useEffect(() => {
+        const col = window._db.collection('mitteilungen');
+        return (teamId ? col.where('ziel', 'in', [teamId, 'alle']) : col).onSnapshot(s => {
+            const ab = new Date(Date.now() - 30 * 86400000).toISOString();
+            setListe(s.docs.map(d => ({ ...d.data(), id: d.id })).filter(m => (m.at || '') > ab).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20));
+        }, e => console.error(e));
+    }, [teamId]);
+    if (!liste.length) return teamId ? null : <div style={{color:'#94a3b8',fontSize:13}}>Noch keine Nachrichten gesendet.</div>;
+    return <>{liste.map(m => (
+        <div key={m.id} style={{background:'#1e293b',border:'1px solid #334155',borderRadius:12,padding:'12px 14px',flexShrink:0}}>
+            <div style={{color:'#93c5fd',fontSize:12,fontWeight:700,marginBottom:4}}>📣 {teamId ? 'Nachricht vom Büro' : 'An ' + m.zielName} · {new Date(m.at).toLocaleString('de-CH', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' })}{!teamId && m.gruppen !== undefined ? ` · ${m.gruppen} Handy${m.gruppen === 1 ? '' : 's'}` : ''}</div>
+            <div style={{color:'#fff',fontSize:14,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{m.text}</div>
+        </div>
+    ))}</>;
+}
+
+function NachrichtModal({ teams, onClose }) {
+    const [ziel, setZiel] = useState('');
+    const [text, setText] = useState('');
+    const [status, setStatus] = useState(null);
+    const [laeuft, setLaeuft] = useState(false);
+    const name = ziel === 'alle' ? 'alle Gruppen' : (teams.find(t => t.id === ziel) || {}).name;
+    const bereit = ziel && text.trim() && !laeuft;
+    const senden = async () => {
+        if (!bereit || (ziel === 'alle' && !confirm(`Diese Nachricht wirklich an alle ${teams.length} Gruppen senden?`))) return;
+        setLaeuft(true); setStatus(null);
+        try {
+            const r = await serverAufruf('nachrichtSenden', { ziel, text });
+            setStatus({ ok: r.gruppen > 0, text: r.gruppen > 0 ? `✅ An ${r.gruppen} Handy${r.gruppen === 1 ? '' : 's'} gesendet (${name}).` : `Gespeichert, aber bei „${name}“ hat noch kein Handy Benachrichtigungen eingeschaltet. Die Gruppe sieht die Nachricht nur in der App.` });
+            setText('');
+        } catch (e) { setStatus({ ok: false, text: 'Senden fehlgeschlagen: ' + e.message }); }
+        setLaeuft(false);
     };
-    useEffect(()=>{
-        const onKey=(ev)=>{
-            if(ev.key>='0'&&ev.key<='9'){ev.preventDefault();handleAction(parseInt(ev.key));}
-            else if(ev.key==='Backspace'){ev.preventDefault();setPin(p=>p.slice(0,-1));setError('');}
-            else if(ev.key==='Escape'){ev.preventDefault();setPin('');setError('');}
-        };
-        window.addEventListener('keydown',onKey);
-        return ()=>window.removeEventListener('keydown',onKey);
-    },[pin]);
+    const feld = {width:'100%',boxSizing:'border-box',background:'#1e293b',border:'1px solid #475569',borderRadius:10,padding:'12px',color:'#fff',fontSize:16,fontFamily:'inherit'};
     return (
-        <div style={{minHeight:'100vh',background:'#030712',display:'flex',alignItems:'center',justifyContent:'center',padding:24}}>
-            <div style={{width:'100%',maxWidth:340,textAlign:'center'}}>
-                <div style={{marginBottom:48}}>
-                    <div style={{width:80,height:80,background:'linear-gradient(135deg,#3b82f6,#6366f1)',borderRadius:24,display:'flex',alignItems:'center',justifyContent:'center',margin:'0 auto 24px',boxShadow:'0 20px 40px rgba(99,102,241,0.3)'}}><Icon name="calendar" size={40} className="text-white"/></div>
-                    <h1 style={{fontSize:28,fontWeight:900,letterSpacing:-1,color:'#fff',fontStyle:'italic',textTransform:'uppercase',margin:'0 0 8px'}}>PE-MONTAGE</h1>
-                    <p style={{color:'#475569',margin:'0 0 12px',fontWeight:700,letterSpacing:'0.2em',fontSize:10,textTransform:'uppercase'}}>Tourendisposition</p>
-                    <div style={{display:'flex',justifyContent:'center'}}><span className="live-badge"><span className="live-dot"></span>{isFirebase?'🔥 Firestore Live':'Lokal (Offline)'}</span></div>
+        <div onClick={onClose} style={{position:'fixed',inset:0,background:'rgba(3,7,18,0.75)',zIndex:400,display:'flex',alignItems:'flex-start',justifyContent:'center',padding:'5vh 16px',overflowY:'auto'}}>
+            <div onClick={ev=>ev.stopPropagation()} style={{width:'100%',maxWidth:560,background:'#0f172a',border:'1px solid #1e293b',borderRadius:20,color:'#fff'}}>
+                <div style={{padding:'16px 20px',borderBottom:'1px solid #1e293b',display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+                    <div style={{fontSize:16,fontWeight:900}}>Nachricht senden</div>
+                    <button onClick={onClose} aria-label="Schliessen" style={{background:'#1e293b',border:'none',borderRadius:10,width:34,height:34,cursor:'pointer',color:'#94a3b8',fontSize:16}}>✕</button>
                 </div>
-                <div style={{marginBottom:32}}>
-                    <div style={{display:'flex',justifyContent:'center',gap:16,marginBottom:16}}>
-                        {[0,1,2,3].map(i=><div key={i} style={{width:16,height:16,borderRadius:'50%',border:`2px solid ${pin.length>i?'#6366f1':'#1e293b'}`,background:pin.length>i?'#6366f1':'transparent',transition:'all 0.2s',transform:pin.length>i?'scale(1.2)':'scale(1)'}}></div>)}
-                    </div>
-                    {error&&<p style={{color:'#ef4444',fontSize:12,fontWeight:700,textTransform:'uppercase',letterSpacing:'0.1em'}}>{error}</p>}
+                <div style={{padding:20,display:'flex',flexDirection:'column',gap:12}}>
+                    <label style={{fontSize:13,fontWeight:700}}>An<select value={ziel} onChange={e=>setZiel(e.target.value)} style={{...feld,marginTop:6}}>
+                        <option value="">Bitte wählen…</option><option value="alle">Alle Gruppen</option>
+                        {teams.slice().sort((a,b)=>(a.name||'').localeCompare(b.name||'')).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
+                    </select></label>
+                    <label style={{fontSize:13,fontWeight:700}}>Text<textarea value={text} maxLength={500} rows={4} onChange={e=>setText(e.target.value)} placeholder="z. B. Morgen Lieferung schon um 06:30" style={{...feld,marginTop:6,resize:'vertical'}}/></label>
+                    <button onClick={senden} disabled={!bereit} style={{background:bereit?'#2563eb':'#1e293b',color:bereit?'#fff':'#64748b',border:'none',borderRadius:12,padding:14,fontSize:15,fontWeight:800,cursor:bereit?'pointer':'not-allowed'}}>{laeuft?'Wird gesendet…':name?`An ${name} senden`:'Senden'}</button>
+                    {status&&<div role="status" style={{fontSize:13,fontWeight:700,color:status.ok?'#4ade80':'#fbbf24'}}>{status.text}</div>}
+                    <div style={{color:'#94a3b8',fontSize:12}}>Alle Admin-Geräte mit eingeschalteten Benachrichtigungen bekommen die Nachricht auch.</div>
+                    <div style={{fontSize:13,fontWeight:800,marginTop:8}}>Zuletzt gesendet</div>
+                    <MitteilungenListe/>
                 </div>
-                <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:12}}>
-                    {[1,2,3,4,5,6,7,8,9,'C',0].map(n=>(<button key={n} onClick={()=>handleAction(n)} style={{height:64,borderRadius:16,fontSize:20,fontWeight:700,border:'none',cursor:'pointer',transition:'all 0.1s',display:'flex',alignItems:'center',justifyContent:'center',background:n==='C'?'#1e293b':'#0f172a',color:n==='C'?'#94a3b8':'#fff',border:n==='C'?'1px solid #334155':'1px solid #1e293b'}} onMouseDown={e=>e.currentTarget.style.transform='scale(0.9)'} onMouseUp={e=>e.currentTarget.style.transform='scale(1)'}>{n}</button>))}
+            </div>
+        </div>
+    );
+}
+
+function GeraeteModal({ onClose }) {
+    const [liste, setListe] = useState(null);
+    const [fehler, setFehler] = useState('');
+    const ich = (firebase.auth().currentUser || {}).uid;
+    const laden = () => window._db.collection('geraete').get({ source: 'server' }).then(s => setListe(s.docs.map(d => ({ id: d.id, ...d.data() })).filter(g => !g.gesperrt)
+        .sort((a, b) => (a.teamName || '').localeCompare(b.teamName || '') || (b.erstelltAt || '').localeCompare(a.erstelltAt || '')))).catch(e => setFehler(e.message));
+    useEffect(() => { laden(); }, []);
+    const sperren = async (g) => {
+        if (!confirm(`${g.geraet || 'Gerät'} von „${g.teamName}“ sperren? Zum Anmelden braucht es danach wieder den Code.`)) return;
+        try { await serverAufruf('geraetSperren', { uid: g.id }); laden(); } catch (e) { alert('Sperren fehlgeschlagen: ' + e.message); }
+    };
+    return (
+        <div onClick={onClose} style={{position:'fixed',inset:0,background:'rgba(3,7,18,0.75)',zIndex:400,display:'flex',alignItems:'flex-start',justifyContent:'center',padding:'5vh 16px',overflowY:'auto'}}>
+            <div onClick={ev=>ev.stopPropagation()} style={{width:'100%',maxWidth:560,background:'#0f172a',border:'1px solid #1e293b',borderRadius:20,overflow:'hidden',color:'#fff'}}>
+                <div style={{padding:'16px 20px',borderBottom:'1px solid #1e293b',display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+                    <div style={{fontSize:16,fontWeight:900}}>Angemeldete Geräte{liste?` (${liste.length})`:''}</div>
+                    <button onClick={onClose} aria-label="Schliessen" style={{background:'#1e293b',border:'none',borderRadius:10,width:34,height:34,cursor:'pointer',color:'#94a3b8',fontSize:16}}>✕</button>
+                </div>
+                <div style={{padding:'12px 20px 20px',maxHeight:'70vh',overflowY:'auto',display:'flex',flexDirection:'column',gap:8}}>
+                    {fehler ? <div style={{color:'#f87171',fontSize:13}}>Laden fehlgeschlagen: {fehler}</div> : !liste ? <div style={{color:'#94a3b8',fontSize:13}}>Wird geladen…</div> : liste.map(g => (
+                        <div key={g.id} style={{background:'#1e293b',borderRadius:12,padding:'10px 14px',display:'flex',alignItems:'center',gap:10}}>
+                            <div style={{flex:1,minWidth:0}}>
+                                <div style={{fontSize:13,fontWeight:800}}>{g.teamName}</div>
+                                <div style={{color:'#94a3b8',fontSize:12}}>{g.geraet} · seit {new Date(g.erstelltAt).toLocaleDateString('de-CH')} · {g.fcmToken ? '🔔 Push an' : 'Push aus'}</div>
+                            </div>
+                            {g.id === ich ? <span style={{color:'#94a3b8',fontSize:12}}>dieses Gerät</span> : <button onClick={()=>sperren(g)} style={{background:'rgba(220,38,38,0.2)',border:'1px solid rgba(220,38,38,0.5)',borderRadius:8,padding:'8px 12px',color:'#fca5a5',fontSize:12,fontWeight:800,cursor:'pointer'}}>Sperren</button>}
+                        </div>
+                    ))}
                 </div>
             </div>
         </div>
@@ -2364,12 +2452,12 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
     const currentCalConfig = CAL_TYPE_CONFIG[activeCalType]||CAL_TYPE_CONFIG.montage;
 
     useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;const unsub=onSnapshot(collection(db,`teams_cal_${team.id}`),snap=>{setCalEntries(snap.docs.map(d=>({id:d.id,...d.data()})));});return unsub;},[team.id]);
-    useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,'standby_items'),snap=>{setStandbyItems(snap.docs.map(d=>({id:d.id,...d.data()})));});},[]);
+    useEffect(()=>{if(!isAdminAccess)return;const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,'standby_items'),snap=>{setStandbyItems(snap.docs.map(d=>({id:d.id,...d.data()})));});},[]);
     // ── Ferien & Monteure live laden ──
     useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,`monteurs_${team.id}_${activeCalType}`),snap=>{setMonteurs(snap.docs.map(d=>({id:d.id,...d.data()})));});},[team.id,activeCalType]);
     useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,`ferien_${team.id}_${activeCalType}`),snap=>{setFerien(snap.docs.map(d=>({id:d.id,...d.data()})));});},[team.id,activeCalType]);
     useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,'reminders'),snap=>{setReminders(snap.docs.map(d=>({id:d.id,...d.data()})));});},[]);
-    useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,'move_requests'),snap=>{setMoveRequests(snap.docs.map(d=>({id:d.id,...d.data()})).filter(r=>r.status==='open'));});},[]);
+    useEffect(()=>{if(!isAdminAccess)return;const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,'move_requests'),snap=>{setMoveRequests(snap.docs.map(d=>({id:d.id,...d.data()})).filter(r=>r.status==='open'));});},[]);
     const ferienAmTag = (dayStr)=>ferien.filter(f=>{const s=(f.start||'').substring(0,10);const e=(f.end||f.start||'').substring(0,10);return s&&dayStr>=s&&dayStr<=e;});
     const addMonteur = async (name)=>{const n=(name||'').trim();if(!n)return;if(monteurs.some(m=>(m.name||'').toLowerCase()===n.toLowerCase())){setNewMonteurName('');return;}const{db,doc,setDoc}=window.FirebaseSDK;const id=`mon-${genId()}`;await setDoc(doc(db,`monteurs_${team.id}_${activeCalType}`,id),{id,name:n,createdAt:new Date().toISOString()});setNewMonteurName('');};
     const deleteMonteur = async (id)=>{const{db,doc,deleteDoc}=window.FirebaseSDK;await deleteDoc(doc(db,`monteurs_${team.id}_${activeCalType}`,id));};
@@ -2613,7 +2701,7 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
 
             <div style={{background:'#1e293b',padding:isMobile?'8px':'8px 10px',display:'flex',flexDirection:isMobile?'column':'row',alignItems:isMobile?'stretch':'center',justifyContent:'space-between',position:'sticky',top:0,zIndex:40,borderBottom:'2px solid #334155',flexShrink:0,gap:isMobile?8:4}}>
                 <div style={{display:'flex',alignItems:'center',gap:10,flex:isMobile?'none':'0 0 auto',justifyContent:isMobile?'space-between':'flex-start'}}>
-                    <button onClick={onBack} style={{background:'#334155',border:'none',borderRadius:10,width:34,height:34,flexShrink:0,display:'flex',alignItems:'center',justifyContent:'center',cursor:'pointer'}}><Icon name="arrow-left" size={16} className="text-blue-400"/></button>
+                    <button onClick={onBack} title={isAdminAccess?'Zurück':'Abmelden'} aria-label={isAdminAccess?'Zurück':'Abmelden'} style={{background:'#334155',border:'none',borderRadius:10,width:34,height:34,flexShrink:0,display:'flex',alignItems:'center',justifyContent:'center',cursor:'pointer'}}><Icon name={isAdminAccess?'arrow-left':'log-out'} size={16} className="text-blue-400"/></button>
                     <div>
                         <div style={{color:'#94a3b8',fontSize:9,fontWeight:700,textTransform:'uppercase',letterSpacing:2}}>{isAdminAccess?'ADMIN':'TEAM'}</div>
                         <div style={{display:'flex',alignItems:'baseline',gap:6}}><span style={{color:'#60a5fa',fontSize:isMobile?20:26,fontWeight:900,lineHeight:1,letterSpacing:-1,whiteSpace:'nowrap'}}>KW {kw}</span></div>
@@ -2964,6 +3052,7 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
                             <button onClick={()=>setShowMessages(false)} style={{background:'#1e293b',border:'none',borderRadius:10,width:34,height:34,cursor:'pointer',color:'#94a3b8',fontSize:16,display:'flex',alignItems:'center',justifyContent:'center'}}>✕</button>
                         </div>
                         <div style={{flex:1,overflowY:'auto',padding:'12px 16px',display:'flex',flexDirection:'column',gap:8}}>
+                            <MitteilungenListe teamId={team.id}/>
                             {newEntries.length===0?(
                                 <div style={{textAlign:'center',padding:'40px 0',color:'#475569'}}><div style={{fontSize:36,marginBottom:10}}>✅</div><div style={{fontSize:12,fontWeight:900,textTransform:'uppercase',letterSpacing:1}}>Keine neuen Aufträge</div></div>
                             ):newEntries.map(e=>{
@@ -3320,6 +3409,8 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
     const [isSaving, setIsSaving] = useState(false);
     const [deleteConfirm, setDeleteConfirm] = useState(null);
     const [deleteCodeInput, setDeleteCodeInput] = useState('');
+    const [showGeraete, setShowGeraete] = useState(false);
+    const [showNachricht, setShowNachricht] = useState(false);
     const [editTeam, setEditTeam] = useState(null);
     const [newTeam, setNewTeam] = useState({ name:'',pin:'',color:'#3b82f6',calTypes:['montage'] });
     const [showBilling, setShowBilling] = useState(false);
@@ -3335,7 +3426,7 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
     const serializeCalTypes=(types)=>{if(!types||types.length===0)return'montage';if(types.length===3)return'all';if(types.length===1)return types[0];return JSON.stringify(types);};
     const handleAddTeam=async()=>{if(!newTeam.name.trim()){alert('Bitte Team-Name eingeben!');return;}if(!newTeam.pin.trim()||newTeam.pin.length!==4){alert('Bitte 4-stelligen PIN eingeben!');return;}if(!/^\d{4}$/.test(newTeam.pin)){alert('PIN muss aus 4 Ziffern bestehen!');return;}setIsSaving(true);try{const{db,doc,setDoc}=window.FirebaseSDK;const id=genTeamId(newTeam.name);const calType=serializeCalTypes(newTeam.calTypes);const teamData={id,name:newTeam.name.trim(),pin:newTeam.pin.trim(),color:newTeam.color||'#3b82f6',calType,createdAt:new Date().toISOString()};await setDoc(doc(db,'teams_config',id),teamData);setIsAdding(false);setNewTeam({name:'',pin:'',color:'#3b82f6',calTypes:['montage']});}catch(err){alert('Fehler: '+err.message);}finally{setIsSaving(false);}};
     const handleSaveEditTeam=async()=>{if(!editTeam)return;const{db,doc,updateDoc}=window.FirebaseSDK;const calType=serializeCalTypes(editTeam.calTypes||parseCalTypes(editTeam.calType));await updateDoc(doc(db,'teams_config',editTeam.id),{name:editTeam.name,pin:editTeam.pin,color:editTeam.color,calType});setEditTeam(null);};
-    const confirmDelete=async()=>{if(deleteCodeInput!==ADMIN_PIN){alert('Falscher Code!');return;}const{db,doc,deleteDoc}=window.FirebaseSDK;await deleteDoc(doc(db,'teams_config',deleteConfirm.id));setDeleteConfirm(null);setDeleteCodeInput('');};
+    const confirmDelete=async()=>{try{await serverAufruf('adminCodePruefen',{code:deleteCodeInput});}catch(e){alert(e.message);return;}const{db,doc,deleteDoc}=window.FirebaseSDK;await deleteDoc(doc(db,'teams_config',deleteConfirm.id));setDeleteConfirm(null);setDeleteCodeInput('');};
 
     const CAL_TYPE_OPTIONS=[{key:'montage',label:'🔧 Montage',color:'#2563eb',bg:'#dbeafe',border:'#93c5fd'},{key:'beplankung',label:'🏗 Beplankung',color:'#059669',bg:'#d1fae5',border:'#6ee7b7'},{key:'ausflocken',label:'❄️ Ausflocken',color:'#b45309',bg:'#fef3c7',border:'#fcd34d'}];
     const getTypeBadges=(calType)=>{const types=parseCalTypes(calType);return types.map(t=>CAL_TYPE_OPTIONS.find(o=>o.key===t)).filter(Boolean);};
@@ -3352,10 +3443,14 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
                     <button onClick={onOpenStandby} style={{background:'linear-gradient(135deg,#fef3c7,#fffbeb)',border:'1px solid #fde68a',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 18px',color:'#92400e',fontSize:isMobile?9:10,fontWeight:800,cursor:'pointer',display:'flex',alignItems:'center',gap:5,flex:isMobile?'1 1 auto':'none',justifyContent:'center'}}><Icon name="archive" size={isMobile?11:14}/>📦 Standby</button>
                     <button onClick={()=>setShowReminders(true)} style={{background:'linear-gradient(135deg,#ef4444,#dc2626)',border:'1px solid #fecaca',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 18px',color:'#fff',fontSize:isMobile?9:10,fontWeight:800,cursor:'pointer',display:'flex',alignItems:'center',gap:5,flex:isMobile?'1 1 auto':'none',justifyContent:'center',boxShadow:'0 4px 14px rgba(239,68,68,0.35)'}}>⚠ Hinweise{reminders.length>0?` (${reminders.length})`:''}</button>
                     <button onClick={()=>setShowBilling(true)} style={{background:'linear-gradient(135deg,#f0fdf4,#dcfce7)',border:'1px solid #86efac',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 18px',color:'#15803d',fontSize:isMobile?9:10,fontWeight:800,cursor:'pointer',display:'flex',alignItems:'center',gap:5,flex:isMobile?'1 1 auto':'none',justifyContent:'center'}}><Icon name="receipt" size={isMobile?11:14}/>💰 {isMobile?'Abrechnung':'Admin Abrechnung'}</button>
+                    <button onClick={()=>setShowNachricht(true)} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#334155',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>📣 Nachricht</button>
+                    <button onClick={()=>setShowGeraete(true)} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#334155',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>📱 Geräte</button>
                     <button onClick={onLogout} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#64748b',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>Logout</button>
                 </div>
             </div>
 
+            {showNachricht && <NachrichtModal teams={teams} onClose={()=>setShowNachricht(false)}/>}
+            {showGeraete && <GeraeteModal onClose={()=>setShowGeraete(false)}/>}
             {showReminders && (
                 <div onClick={()=>setShowReminders(false)} style={{position:'fixed',inset:0,background:'rgba(3,7,18,0.75)',backdropFilter:'blur(4px)',zIndex:400,display:'flex',alignItems:'flex-start',justifyContent:'center',padding:'5vh 16px',overflowY:'auto'}}>
                     <div onClick={ev=>ev.stopPropagation()} style={{width:'100%',maxWidth:560,background:'#0f172a',border:'1px solid #1e293b',borderRadius:20,overflow:'hidden',display:'flex',flexDirection:'column'}}>
@@ -3445,7 +3540,7 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
             {deleteConfirm&&(<div style={{position:'fixed',inset:0,zIndex:100,background:'rgba(15,23,42,0.7)',backdropFilter:'blur(8px)',display:'flex',alignItems:'center',justifyContent:'center',padding:16}}>
                 <div style={{background:'#fff',border:'2px solid #fee2e2',borderRadius:24,padding:32,width:'100%',maxWidth:360,boxShadow:'0 40px 80px rgba(239,68,68,0.2)'}}>
                     <h3 style={{color:'#1e293b',fontSize:16,fontWeight:900,textAlign:'center',margin:'0 0 8px 0'}}>Gruppe löschen?</h3>
-                    <p style={{color:'#64748b',textAlign:'center',fontSize:12,margin:'0 0 20px 0'}}>Code <strong style={{color:'#ef4444'}}>8852</strong> eingeben</p>
+                    <p style={{color:'#64748b',textAlign:'center',fontSize:12,margin:'0 0 20px 0'}}>Zum Bestätigen den Admin-Code eingeben</p>
                     <input type="password" placeholder="Admin-Code" style={{width:'100%',background:'#f8fafc',border:'1.5px solid #fecaca',borderRadius:12,padding:'14px',textAlign:'center',fontSize:18,fontWeight:900,letterSpacing:4,color:'#ef4444',outline:'none',boxSizing:'border-box',marginBottom:20}} value={deleteCodeInput} onChange={e=>setDeleteCodeInput(e.target.value)}/>
                     <div style={{display:'flex',gap:12}}><button onClick={()=>{setDeleteConfirm(null);setDeleteCodeInput('');}} style={{flex:1,padding:'12px',background:'#f1f5f9',border:'none',borderRadius:12,color:'#64748b',fontWeight:800,fontSize:11,cursor:'pointer'}}>Abbrechen</button><button onClick={confirmDelete} style={{flex:1,padding:'12px',background:'#ef4444',border:'none',borderRadius:12,color:'#fff',fontWeight:800,fontSize:11,cursor:'pointer'}}>Löschen</button></div>
                 </div>
@@ -4215,28 +4310,48 @@ function VoiceAssistant({ teams, isAdmin, defaultTeam, onNavigate, onCreateEntry
 }
 
 function App() {
-    const [gateOk, setGateOk] = useState(false);
+    const [konto, setKonto] = useState(undefined); // undefined = wird geprüft, null = nicht angemeldet
     const [authState, setAuthState] = useState(null);
     const [teams, setTeams] = useState([]);
     const [ready, setReady] = useState(false);
+    const [startFehler, setStartFehler] = useState('');
     const [voicePrefill, setVoicePrefill] = useState(null);
     const [voiceJumpTarget, setVoiceJumpTarget] = useState(null);
 
-    // Falls schon eine gültige Zugangscode-Sitzung besteht (z.B. nach
-    // Neuladen der Seite im selben Browser), nicht erneut nach dem Code fragen.
-    useEffect(()=>{
-        if(!window.FirebaseReady) return;
-        const unsub = firebase.auth().onAuthStateChanged((user)=>{
-            const gate = window.PE_KALENDER_GATE || {};
-            if(user && user.email === gate.email) setGateOk(true);
-        });
-        return ()=>unsub();
-    },[]);
+    // Das Gerät bleibt angemeldet. Alte Sitzungen mit dem gemeinsamen Konto gelten hier nicht mehr.
+    useEffect(()=>firebase.auth().onIdTokenChanged(async(user)=>{
+        if(!user){setKonto(null);return;}
+        try{
+            const {claims}=await user.getIdTokenResult();
+            if(claims.rolle!=='admin'&&claims.rolle!=='team'){await firebase.auth().signOut();return;}
+            const neu={uid:user.uid,rolle:claims.rolle,teamId:claims.teamId||null};
+            try{localStorage.setItem('pe_geraet',JSON.stringify(neu));}catch(e){}
+            setKonto(k=>k&&k.uid===user.uid?k:neu);
+        }catch(e){
+            // Ohne Empfang: mit den gespeicherten Aufträgen weiterarbeiten. Das steuert nur die Anzeige,
+            // die Rechte prüft weiterhin der Server.
+            let alt=null; try{alt=JSON.parse(localStorage.getItem('pe_geraet')||'null');}catch(e2){}
+            if(e.code==='auth/network-request-failed'&&alt&&alt.uid===user.uid){setKonto(k=>k||alt);return;}
+            if(e.code==='auth/user-disabled'||e.code==='auth/user-token-expired'||e.code==='auth/user-not-found'){setStartFehler('gesperrt');return;}
+            console.error(e);setStartFehler('Keine Verbindung. Bitte Internet prüfen und neu laden.');
+        }
+    }),[]);
 
     useEffect(()=>{
-        if(!gateOk) return;
-        const init=()=>{if(!window.FirebaseSDK||!window.AuthReady){setTimeout(init,100);return;}const{db,collection,onSnapshot}=window.FirebaseSDK;onSnapshot(collection(db,'teams_config'),snap=>{setTeams(snap.docs.map(d=>({...d.data()})));setReady(true);},err=>{console.error(err);setReady(true);});};init();
-    },[gateOk]);
+        if(!konto) return;
+        const gesperrt=(err)=>{console.error(err);if(err.code==='permission-denied')setStartFehler('gesperrt');else setStartFehler('Keine Verbindung. Bitte Internet prüfen und neu laden.');};
+        if(konto.rolle==='admin'){
+            if(window.montageAnmelden) window.montageAnmelden();
+            const{db,collection,onSnapshot}=window.FirebaseSDK;
+            setAuthState({role:'admin'});
+            return onSnapshot(collection(db,'teams_config'),snap=>{setTeams(snap.docs.map(d=>({...d.data()})));setReady(true);},gesperrt);
+        }
+        return window._db.collection('teams_config').doc(konto.teamId).onSnapshot(d=>{
+            if(!d.exists){if(!d.metadata.fromCache)setStartFehler('gesperrt');return;}
+            const{pin,...team}=d.data(); // den Code nicht in der App behalten
+            setAuthState(prev=>({...prev,role:'team',team:{...team,id:d.id}}));setReady(true);
+        },gesperrt);
+    },[konto]);
 
     // ── Sprachassistent: zu einem gefundenen Auftrag springen ──
     const handleVoiceNavigate = (entry, team) => {
@@ -4254,21 +4369,25 @@ function App() {
         }
     };
 
-    if(!gateOk) return <GateScreen onSuccess={()=>setGateOk(true)}/>;
-    if(!ready)return(<div style={{minHeight:'100vh',background:'#030712',display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:16}}><div style={{color:'#6366f1',fontWeight:900,textTransform:'uppercase',letterSpacing:'0.2em',fontSize:13}}>LADE SYSTEM...</div></div>);
-    if(!authState)return <LoginScreen teams={teams} onLogin={(role,team)=>setAuthState({role,team})}/>;
+    const meldung=(text,knopf)=>(<div style={{minHeight:'100vh',background:'#030712',display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:20,padding:24,textAlign:'center'}}><div style={{color:'#cbd5e1',fontWeight:700,fontSize:15,maxWidth:320}}>{text}</div>{knopf}</div>);
+    const knopf=(text,fn)=><button onClick={fn} style={{background:'#6366f1',color:'#fff',border:'none',borderRadius:12,padding:'13px 24px',fontSize:15,fontWeight:800,cursor:'pointer'}}>{text}</button>;
+    if(startFehler==='gesperrt') return meldung('Dieses Gerät ist nicht mehr freigeschaltet. Bitte neu anmelden.',knopf('Neu anmelden',geraetAbmelden));
+    if(startFehler) return meldung(startFehler,knopf('Neu laden',()=>location.reload()));
+    if(konto===null) return <Anmeldung/>;
+    if(!konto||!ready||!authState) return meldung('Wird geladen…');
+    const abmelden=()=>{if(confirm('Wirklich abmelden? Danach kommen keine Benachrichtigungen mehr und es braucht wieder den Code.'))geraetAbmelden();};
 
     if(authState.role==='admin'){
         if(authState.showStandby)return <><StandbyView onBack={()=>setAuthState(prev=>({...prev,showStandby:false}))}/><VoiceAssistant teams={teams} isAdmin={true} onNavigate={handleVoiceNavigate} onCreateEntry={handleVoiceCreateEntry}/></>;
         if(authState.showSearch)return <><GlobalSearchModal teams={teams} onClose={()=>setAuthState(prev=>({...prev,showSearch:false}))} onNavigate={(entry,team)=>{setAuthState(prev=>({...prev,showSearch:false,adminViewingTeam:team,adminCalType:entry.calType||'montage',scrollToEntry:entry}));}}/><VoiceAssistant teams={teams} isAdmin={true} onNavigate={handleVoiceNavigate} onCreateEntry={handleVoiceCreateEntry}/></>;
         if(authState.adminViewingTeam)return <><CalendarView key={authState.scrollToEntry?.id||authState.adminViewingTeam} team={authState.adminViewingTeam} teams={teams} isAdminAccess={true} activeCalType={authState.adminCalType||'montage'} scrollToEntry={authState.scrollToEntry||null} voicePrefill={voicePrefill} onVoicePrefillApplied={()=>setVoicePrefill(null)} onBack={()=>setAuthState(prev=>({...prev,adminViewingTeam:null,adminCalType:null,scrollToEntry:null}))}/><VoiceAssistant teams={teams} isAdmin={true} onNavigate={handleVoiceNavigate} onCreateEntry={handleVoiceCreateEntry}/></>;
-        return <><AdminPanel teams={teams} onLogout={()=>setAuthState(null)} onSelectTeam={(team,calType)=>setAuthState(prev=>({...prev,adminViewingTeam:team,adminCalType:calType,scrollToEntry:null}))} onOpenStandby={()=>setAuthState(prev=>({...prev,showStandby:true}))} onSearch={()=>setAuthState(prev=>({...prev,showSearch:true}))}/><VoiceAssistant teams={teams} isAdmin={true} onNavigate={handleVoiceNavigate} onCreateEntry={handleVoiceCreateEntry}/></>;
+        return <><PushHinweis admin={true}/><AdminPanel teams={teams} onLogout={abmelden} onSelectTeam={(team,calType)=>setAuthState(prev=>({...prev,adminViewingTeam:team,adminCalType:calType,scrollToEntry:null}))} onOpenStandby={()=>setAuthState(prev=>({...prev,showStandby:true}))} onSearch={()=>setAuthState(prev=>({...prev,showSearch:true}))}/><VoiceAssistant teams={teams} isAdmin={true} onNavigate={handleVoiceNavigate} onCreateEntry={handleVoiceCreateEntry}/></>;
     }
 
     const team=authState.team;
     const teamTypes=parseCalTypes(team.calType);
     const defaultType=authState.activeCalType||teamTypes[0]||'montage';
-    return <CalendarView key={voiceJumpTarget?.id||'main'} team={team} isAdminAccess={false} activeCalType={defaultType} scrollToEntry={voiceJumpTarget} voicePrefill={voicePrefill} onVoicePrefillApplied={()=>setVoicePrefill(null)} onBack={()=>setAuthState(null)}/>;
+    return <><PushHinweis/><CalendarView key={voiceJumpTarget?.id||'main'} team={team} isAdminAccess={false} activeCalType={defaultType} scrollToEntry={voiceJumpTarget} voicePrefill={voicePrefill} onVoicePrefillApplied={()=>setVoicePrefill(null)} onBack={abmelden}/></>;
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(<App/>);

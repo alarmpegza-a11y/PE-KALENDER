@@ -25,7 +25,6 @@
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-functions-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-messaging-compat.js"></script>
 
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700;800;900&family=DM+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
@@ -1078,7 +1077,7 @@ function RechnungEinreichen({ team, auswahl, entries, onClose }) {
         if (!bereit) return;
         setLaeuft(true); setFehler('');
         try { setFertig(await serverAufruf('rechnungEinreichen', { auftraege: auswahl.map(e => e.id), rechnungsNr: nr.trim(), betrag: wert, begruendung: grund })); }
-        catch (e) { setFehler(e.message === 'internal' || !navigator.onLine ? 'Keine Verbindung. Bitte zuerst unter „Meine Rechnungen“ nachsehen, ob sie schon angekommen ist.' : e.message); }
+        catch (e) { setFehler(e.code === 'functions/unavailable' ? 'Keine Verbindung. Bitte zuerst unter „Meine Rechnungen“ nachsehen, ob sie schon angekommen ist.' : e.message); }
         setLaeuft(false);
     };
     return (
@@ -1555,7 +1554,25 @@ function MonteurBillingModal({ team, onClose }) {
 // ANMELDUNG — Codes prüft nur der Server (Cloud Function "anmelden").
 // Danach bleibt das Gerät angemeldet, bis man sich abmeldet oder der Admin es sperrt.
 // ============================================================
-const serverAufruf = (name, daten) => window.PE_APP.functions('europe-west1').httpsCallable(name)(daten).then(r => r.data);
+// Bewusst ohne firebase-functions: Dessen Version 9.23 holt bei jedem Aufruf selbst eine Push-Adresse
+// und bricht ab, wenn Push erlaubt, aber noch nicht eingerichtet ist (z. B. beim Anmelden).
+const SERVER_URL = 'https://europe-west1-pe-kalender-alle-gruppen.cloudfunctions.net/';
+async function serverAufruf(name, daten) {
+    const fehler = (code, text) => Object.assign(new Error(text), { code: 'functions/' + code });
+    const keinNetz = () => fehler('unavailable', 'Keine Verbindung zum Server. Bitte nochmals versuchen.');
+    const headers = { 'Content-Type': 'application/json' };
+    const user = window.PE_APP.auth().currentUser;
+    const abbruch = new AbortController(), uhr = setTimeout(() => abbruch.abort(), 70000);
+    let antwort, inhalt = null;
+    try {
+        if (user) headers.Authorization = 'Bearer ' + await user.getIdToken();
+        antwort = await fetch(SERVER_URL + name, { method: 'POST', headers, body: JSON.stringify({ data: daten === undefined ? null : daten }), signal: abbruch.signal });
+        inhalt = await antwort.json().catch(() => null);
+    } catch (e) { throw keinNetz(); } finally { clearTimeout(uhr); }
+    if (inhalt && inhalt.error) throw fehler(String(inhalt.error.status || 'internal').toLowerCase().replace(/_/g, '-'), inhalt.error.message || 'Serverfehler. Bitte nochmals versuchen.');
+    if (!antwort.ok || !inhalt) throw keinNetz();
+    return inhalt.result;
+}
 
 function geraeteName() {
     const u = navigator.userAgent;
@@ -1663,7 +1680,6 @@ function Anmeldung() {
             await window.PE_APP.auth().signInWithCustomToken(r.token);
         } catch (e) {
             if (e.code === 'functions/permission-denied') { setTimeout(() => setGate(null), 1800); throw new Error('Code falsch. Bitte nochmals beginnen.'); }
-            if (e.code === 'functions/internal' || e.code === 'functions/unavailable') throw new Error('Keine Verbindung zum Server.');
             throw e;
         }
     }}/>;

@@ -524,7 +524,7 @@ function downloadEntryPDF(entry) {
 // ============================================================
 // MONTEUR BILLING PDF EXPORT
 // ============================================================
-function downloadMonteurBillingPDF(entries, teamName) {
+function downloadMonteurBillingPDF(entries, teamName, zusatz) {
     return new Promise(resolve => {
         try {
             const { jsPDF } = window.jspdf;
@@ -539,6 +539,7 @@ function downloadMonteurBillingPDF(entries, teamName) {
             setFont(14,'bold',[255,255,255]); doc.text('ABRECHNUNG — FERTIGMONTIERTE AUFTRÄGE',margin,13);
             setFont(9,'normal',[200,255,230]); doc.text(`Gruppe: ${teamName} · Erstellt: ${today} · ${entries.length} Aufträge`,pageW-margin,13,{align:'right'});
             y=28;
+            if(zusatz){setFont(12,'bold',[0,0,0]);doc.text(zusatz,margin,29);y=39;}
 
             doc.setFillColor(240,253,244); doc.rect(margin,y-4,contentW,8,'F');
             doc.setDrawColor(16,185,129); doc.setLineWidth(0.5); doc.line(margin,y+4,pageW-margin,y+4);
@@ -1031,6 +1032,261 @@ function GlobalSearchModal({ teams, onClose, onNavigate }) {
 }
 
 // ============================================================
+// RECHNUNGSKONTROLLE — Einreichen (Gruppe) und Prüfen (Admin)
+// ============================================================
+const nrKern = (s) => (/\d{6,}/.exec(String(s || '')) || [''])[0];
+const chf = (n) => 'CHF ' + Number(n || 0).toLocaleString('de-CH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const leseBetrag = (s) => { const t = String(s).replace(/[\s'’]/g, '').replace(',', '.'); return /^\d+(\.\d{1,2})?$/.test(t) ? Number(t) : NaN; };
+const RE_STATUS = { eingereicht: ['Wird geprüft', '#fbbf24'], freigegeben: ['Freigegeben', '#4ade80'], zurueckgewiesen: ['Zurückgewiesen', '#f87171'] };
+const hinweisText = (h) => h.art === 'schonAbgerechnet' ? `Nummer schon ${h.anzahl}× abgerechnet, zuletzt Termin ${formatDate(h.zuletzt)}` : h.art === 'mehrfachInRechnung' ? 'Nummer mehrfach in dieser Rechnung' : h.art === 'terminZukunft' ? 'Termin liegt in der Zukunft' : 'Ohne Auftragsnummer';
+const anzahlAuftraege = (n) => `${n} ${n === 1 ? 'Auftrag' : 'Aufträge'}`;
+
+// teamId = nur eigene Rechnungen, null = alle (Admin), undefined = aus
+function useRechnungen(teamId) {
+    const [liste, setListe] = useState([]);
+    useEffect(() => {
+        setListe([]);
+        if (teamId === undefined) return;
+        const col = window._db.collection('rechnungen');
+        return (teamId ? col.where('teamId', '==', teamId) : col).onSnapshot(s => setListe(s.docs.map(d => d.data()).sort((a, b) => b.eingereichtAt.localeCompare(a.eingereichtAt))), e => console.error(e));
+    }, [teamId]);
+    return liste;
+}
+
+const rechnungPDF = (r) => downloadMonteurBillingPDF(r.auftraege, r.teamName, `Freigabe-Nr. ${r.freigabeNr}   ·   Rechnung ${r.rechnungsNr}   ·   CHF ${Number(r.betrag).toFixed(2)}   ·   ${RE_STATUS[r.status][0]}`);
+const reFeld = {width:'100%',boxSizing:'border-box',background:'#1e293b',border:'1px solid #475569',borderRadius:10,padding:'12px',color:'#fff',fontSize:16,fontFamily:'inherit',marginTop:6};
+const reKnopf = (farbe, an = true) => ({background:an?farbe:'#1e293b',color:an?'#fff':'#64748b',border:'none',borderRadius:10,padding:'12px 16px',fontSize:14,fontWeight:800,cursor:an?'pointer':'not-allowed'});
+
+function RechnungEinreichen({ team, auswahl, entries, onClose }) {
+    const [nr, setNr] = useState('');
+    const [betrag, setBetrag] = useState('');
+    const [grund, setGrund] = useState('');
+    const [fehler, setFehler] = useState('');
+    const [laeuft, setLaeuft] = useState(false);
+    const [fertig, setFertig] = useState(null);
+    const ids = new Set(auswahl.map(e => e.id));
+    const warnung = (e) => {
+        const k = nrKern(e.auftragsNr);
+        if (!k) return null;
+        if (entries.some(x => !ids.has(x.id) && nrKern(x.auftragsNr) === k && (x.isBilled || x.monteurBilled))) return 'Diese Auftragsnummer wurde schon abgerechnet.';
+        return auswahl.filter(x => nrKern(x.auftragsNr) === k).length > 1 ? 'Diese Auftragsnummer ist mehrfach gewählt.' : null;
+    };
+    const mitWarnung = auswahl.filter(warnung);
+    const wert = leseBetrag(betrag);
+    const bereit = nr.trim() && wert > 0 && (!mitWarnung.length || grund.trim()) && !laeuft;
+    const senden = async () => {
+        if (!bereit) return;
+        setLaeuft(true); setFehler('');
+        try { setFertig(await serverAufruf('rechnungEinreichen', { auftraege: auswahl.map(e => e.id), rechnungsNr: nr.trim(), betrag: wert, begruendung: grund })); }
+        catch (e) { setFehler(e.message === 'internal' || !navigator.onLine ? 'Keine Verbindung. Bitte zuerst unter „Meine Rechnungen“ nachsehen, ob sie schon angekommen ist.' : e.message); }
+        setLaeuft(false);
+    };
+    return (
+        <div style={{position:'fixed',inset:0,background:'#0f172a',zIndex:300,overflowY:'auto',color:'#fff'}}>
+            <div style={{maxWidth:600,margin:'0 auto',padding:20,display:'flex',flexDirection:'column',gap:14}}>
+                {fertig ? <>
+                    <div style={{fontSize:20,fontWeight:900}}>✅ Rechnung eingereicht</div>
+                    <div style={{background:'#1e293b',borderRadius:14,padding:20,textAlign:'center'}}>
+                        <div style={{color:'#94a3b8',fontSize:13}}>Freigabe-Nr.</div>
+                        <div style={{fontSize:30,fontWeight:900}}>{fertig.freigabeNr}</div>
+                    </div>
+                    <div style={{fontSize:14,lineHeight:1.5}}>Schreibt diese Nummer auf eure Rechnung und legt das PDF bei. Rechnungen ohne Freigabe-Nr. werden nicht angenommen.</div>
+                    <button onClick={() => rechnungPDF(fertig)} style={reKnopf('#2563eb')}>PDF herunterladen</button>
+                    <button onClick={onClose} style={reKnopf('#334155')}>Fertig</button>
+                </> : <>
+                    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                        <div style={{fontSize:20,fontWeight:900}}>Rechnung einreichen</div>
+                        <button onClick={onClose} aria-label="Schliessen" style={{...reKnopf('#1e293b'),padding:'8px 12px'}}>✕</button>
+                    </div>
+                    <div style={{color:'#94a3b8',fontSize:13}}>{anzahlAuftraege(auswahl.length)} · {team.name}</div>
+                    {auswahl.map(e => { const w = warnung(e); return (
+                        <div key={e.id} style={{background:'#1e293b',borderRadius:10,padding:'10px 12px',border:w?'1px solid #f59e0b':'1px solid #334155'}}>
+                            <div style={{fontSize:14,fontWeight:700}}>{e.customer}</div>
+                            <div style={{color:'#94a3b8',fontSize:12}}>{formatDate(e.deliveryDate)} · {cleanAuftragsNr(e.auftragsNr) || 'ohne Nummer'}</div>
+                            {w && <div style={{color:'#fbbf24',fontSize:12,fontWeight:700,marginTop:4}}>⚠ {w}</div>}
+                        </div>
+                    ); })}
+                    <label style={{fontSize:13,fontWeight:700}}>Eure Rechnungsnummer<input id="re-nr" value={nr} maxLength={40} onChange={e => setNr(e.target.value)} style={reFeld}/></label>
+                    <label style={{fontSize:13,fontWeight:700}}>Rechnungsbetrag in CHF (inkl. MWST)<input id="re-betrag" value={betrag} inputMode="decimal" placeholder="z. B. 1250.50" onChange={e => setBetrag(e.target.value)} style={reFeld}/></label>
+                    {betrag && !(wert > 0) && <div style={{color:'#f87171',fontSize:13}}>Bitte nur eine Zahl eingeben, zum Beispiel 1250.50</div>}
+                    {mitWarnung.length > 0 && <label style={{fontSize:13,fontWeight:700,color:'#fbbf24'}}>Warum wird die Nummer nochmals verrechnet?<textarea id="re-grund" value={grund} maxLength={500} rows={2} placeholder="z. B. zweiter Montagetag" onChange={e => setGrund(e.target.value)} style={reFeld}/></label>}
+                    {fehler && <div role="alert" style={{color:'#f87171',fontSize:14,fontWeight:700}}>{fehler}</div>}
+                    <button onClick={senden} disabled={!bereit} style={{...reKnopf('#059669', bereit),padding:16}}>{laeuft ? 'Wird eingereicht…' : 'Jetzt einreichen'}</button>
+                </>}
+            </div>
+        </div>
+    );
+}
+
+function MeineRechnungen({ rechnungen }) {
+    if (!rechnungen.length) return null;
+    return (
+        <div>
+            <div style={{color:'#60a5fa',fontSize:13,fontWeight:800,marginBottom:10}}>Meine Rechnungen</div>
+            <div style={{display:'flex',flexDirection:'column',gap:8}}>
+                {rechnungen.map(r => (
+                    <div key={r.id} style={{background:'#1e293b',border:'1px solid #334155',borderRadius:12,padding:'12px 14px',display:'flex',gap:10,alignItems:'center'}}>
+                        <div style={{flex:1,minWidth:0}}>
+                            <div style={{color:'#fff',fontSize:14,fontWeight:800}}>{r.freigabeNr} · <span style={{color:RE_STATUS[r.status][1]}}>{RE_STATUS[r.status][0]}</span></div>
+                            <div style={{color:'#94a3b8',fontSize:12,marginTop:2}}>Rechnung {r.rechnungsNr} · {chf(r.betrag)} · {anzahlAuftraege(r.auftraege.length)}</div>
+                            {r.status === 'zurueckgewiesen' && <div style={{color:'#fca5a5',fontSize:13,marginTop:4}}>Grund: {r.grund}<br/>Die Aufträge sind wieder offen.</div>}
+                        </div>
+                        {r.status !== 'zurueckgewiesen' && <button onClick={() => rechnungPDF(r)} style={{...reKnopf('#334155'),padding:'8px 12px',fontSize:12}}>PDF</button>}
+                    </div>
+                ))}
+            </div>
+        </div>
+    );
+}
+
+function RechnungKarte({ r }) {
+    const [offen, setOffen] = useState(r.status === 'eingereicht');
+    const [ablehnen, setAblehnen] = useState(false);
+    const [grund, setGrund] = useState('');
+    const [laeuft, setLaeuft] = useState(false);
+    const [fehler, setFehler] = useState('');
+    const warn = r.auftraege.filter(a => a.hinweise.length).length;
+    const los = async (entscheid) => {
+        setLaeuft(true); setFehler('');
+        try { await serverAufruf('rechnungPruefen', { id: r.id, entscheid, grund }); setAblehnen(false); } catch (e) { setFehler(e.message); }
+        setLaeuft(false);
+    };
+    return (
+        <div style={{background:'#1e293b',border:'1px solid #334155',borderRadius:14,padding:16,flexShrink:0}}>
+            <div style={{display:'flex',flexWrap:'wrap',gap:'4px 12px',alignItems:'baseline'}}>
+                <span style={{fontSize:16,fontWeight:900}}>{r.teamName}</span>
+                <span style={{fontSize:16,fontWeight:900}}>{chf(r.betrag)}</span>
+                <span style={{color:RE_STATUS[r.status][1],fontSize:13,fontWeight:800}}>{RE_STATUS[r.status][0]}</span>
+            </div>
+            <div style={{color:'#94a3b8',fontSize:13,marginTop:4}}>{r.freigabeNr} · Rechnung {r.rechnungsNr} · eingereicht {formatDate(r.eingereichtAt)}</div>
+            {warn > 0 && <div style={{color:'#fbbf24',fontSize:13,fontWeight:800,marginTop:8}}>⚠ Bei {warn} von {anzahlAuftraege(r.auftraege.length)} genauer hinschauen</div>}
+            {r.begruendung && <div style={{fontSize:13,marginTop:6}}>Begründung der Gruppe: „{r.begruendung}“</div>}
+            {r.grund && <div style={{fontSize:13,marginTop:6,color:'#fca5a5'}}>Zurückgewiesen: {r.grund}</div>}
+            <button onClick={() => setOffen(!offen)} style={{background:'none',border:'none',color:'#93c5fd',fontSize:13,fontWeight:700,padding:'10px 0',cursor:'pointer'}}>{offen ? '▾' : '▸'} {anzahlAuftraege(r.auftraege.length)}</button>
+            {offen && <div style={{display:'flex',flexDirection:'column',gap:6,marginBottom:10}}>
+                {r.auftraege.map(a => (
+                    <div key={a.id} style={{background:'#0f172a',borderRadius:8,padding:'8px 12px',borderLeft:`3px solid ${a.hinweise.length ? '#f59e0b' : '#22c55e'}`}}>
+                        <div style={{fontSize:13,fontWeight:700}}>{a.customer} <span style={{color:'#94a3b8',fontWeight:400}}>· {formatDate(a.deliveryDate)} · {cleanAuftragsNr(a.auftragsNr) || 'ohne Nummer'}{a.entryType ? ' · ' + a.entryType : ''}</span></div>
+                        {a.address && <div style={{color:'#94a3b8',fontSize:12}}>{a.address}</div>}
+                        {a.hinweise.map(h => <div key={h.art} style={{color:'#fbbf24',fontSize:12,fontWeight:700}}>⚠ {hinweisText(h)}</div>)}
+                    </div>
+                ))}
+            </div>}
+            {fehler && <div role="alert" style={{color:'#f87171',fontSize:13,fontWeight:700,marginBottom:8}}>{fehler}</div>}
+            {ablehnen ? <div>
+                <label style={{fontSize:13,fontWeight:700}}>Grund (die Gruppe sieht ihn)<textarea value={grund} maxLength={500} rows={2} onChange={e => setGrund(e.target.value)} style={reFeld}/></label>
+                <div style={{display:'flex',gap:8,marginTop:8}}>
+                    <button disabled={!grund.trim() || laeuft} onClick={() => los('zurueckweisen')} style={reKnopf('#dc2626', !!grund.trim() && !laeuft)}>Ablehnung senden</button>
+                    <button onClick={() => setAblehnen(false)} style={reKnopf('#334155')}>Abbrechen</button>
+                </div>
+            </div> : <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                {r.status === 'eingereicht' && <button disabled={laeuft} onClick={() => los('freigeben')} style={reKnopf('#15803d', !laeuft)}>✓ Freigeben</button>}
+                {r.status === 'eingereicht' && <button disabled={laeuft} onClick={() => setAblehnen(true)} style={reKnopf('#dc2626', !laeuft)}>Zurückweisen</button>}
+                {r.status === 'freigegeben' && <button onClick={() => setAblehnen(true)} style={reKnopf('#334155')}>Freigabe zurücknehmen</button>}
+                <button onClick={() => rechnungPDF(r)} style={reKnopf('#334155')}>PDF</button>
+            </div>}
+        </div>
+    );
+}
+
+// Rechnung auf Papier oder als PDF: Nummern einfügen, die App sagt pro Nummer, ob sie verrechnet werden darf.
+function PapierPruefung({ teams, rechnungen }) {
+    const [ziel, setZiel] = useState((teams.find(t => t.rechnungskontrolle) || {}).id || '');
+    const [text, setText] = useState('');
+    const [daten, setDaten] = useState(null);
+    const [fehler, setFehler] = useState('');
+    useEffect(() => {
+        let weg = false;
+        Promise.all(teams.map(async t => (await window._db.collection('teams_cal_' + t.id).get()).docs.map(d => ({ ...d.data(), id: d.id, teamId: t.id, teamName: t.name }))))
+            .then(a => { if (!weg) setDaten(a.flat()); }, e => { if (!weg) setFehler('Aufträge konnten nicht geladen werden: ' + e.message); });
+        return () => { weg = true; };
+    }, []);
+    const ergebnis = useMemo(() => {
+        if (!daten || !ziel) return [];
+        const anzahl = {};
+        (text.match(/\d+/g) || []).filter(n => n.length === 8 || n.length === 9).forEach(n => { anzahl[n] = (anzahl[n] || 0) + 1; });
+        const folge = ['rot', 'gelb', 'gruen'];
+        return Object.entries(anzahl).map(([n, mal]) => {
+            const alle = daten.filter(e => nrKern(e.auftragsNr) === n), e = alle.filter(x => x.teamId === ziel);
+            const weg = e.filter(x => x.isBilled || x.monteurBilled), frei = e.filter(x => x.isDone && !x.isBilled && !x.monteurBilled);
+            const re = rechnungen.find(r => r.teamId === ziel && r.status !== 'zurueckgewiesen' && r.auftraege.some(a => nrKern(a.auftragsNr) === n));
+            const wann = weg.map(x => x.billedAt || x.monteurBilledAt || '').sort().pop();
+            let s;
+            if (!alle.length) s = ['rot', 'Steht nicht in der App'];
+            else if (!e.length) s = ['rot', 'Gehört einer anderen Gruppe: ' + [...new Set(alle.map(x => x.teamName))].join(', ')];
+            else if (weg.length && !frei.length) s = ['rot', re ? `Schon in Rechnung ${re.rechnungsNr} (${re.freigabeNr}) vom ${formatDate(re.eingereichtAt)}` : `Schon abgerechnet${wann ? ', eingetragen am ' + formatDate(wann) : ''}`];
+            else if (weg.length) s = ['gelb', `${weg.length}× schon abgerechnet, ${frei.length}× noch offen. Bitte nachfragen.`];
+            else if (frei.length) s = ['gruen', 'Erledigt und noch nicht abgerechnet'];
+            else s = ['gelb', 'Noch nicht als erledigt gemeldet'];
+            return { n, mal, kunde: ((e[0] || alle[0] || {}).customer) || '', farbe: s[0], text: s[1] };
+        }).sort((a, b) => folge.indexOf(a.farbe) - folge.indexOf(b.farbe));
+    }, [daten, ziel, text, rechnungen]);
+    const F = { rot: ['#f87171', '❌'], gelb: ['#fbbf24', '⚠'], gruen: ['#4ade80', '✅'] };
+    const zahl = (f) => ergebnis.filter(x => x.farbe === f).length;
+    return <>
+        <div style={{fontSize:14,lineHeight:1.5}}>Hast du eine Rechnung per Post oder E-Mail bekommen? Kopiere den Text oder die Auftragsnummern hier hinein.</div>
+        <label style={{fontSize:13,fontWeight:700}}>Gruppe<select value={ziel} onChange={e => setZiel(e.target.value)} style={reFeld}><option value="">Bitte wählen…</option>{teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+        <label style={{fontSize:13,fontWeight:700}}>Text oder Auftragsnummern<textarea id="re-papier" rows={6} value={text} onChange={e => setText(e.target.value)} placeholder={'290123456\n290123457'} style={reFeld}/></label>
+        {fehler && <div role="alert" style={{color:'#f87171',fontSize:13}}>{fehler}</div>}
+        {!fehler && !daten && <div style={{color:'#94a3b8',fontSize:13}}>Aufträge werden geladen…</div>}
+        {daten && text.trim() && ziel && !ergebnis.length && <div style={{color:'#fbbf24',fontSize:13}}>Keine Auftragsnummer mit 8 oder 9 Ziffern gefunden.</div>}
+        {ergebnis.length > 0 && <div style={{fontSize:14,fontWeight:800}}>{ergebnis.length} {ergebnis.length === 1 ? 'Nummer' : 'Nummern'}: {zahl('gruen')} in Ordnung, {zahl('gelb')} nachfragen, {zahl('rot')} nicht bezahlen</div>}
+        {ergebnis.map(x => (
+            <div key={x.n} style={{background:'#1e293b',borderRadius:10,padding:'10px 12px',borderLeft:`3px solid ${F[x.farbe][0]}`,flexShrink:0}}>
+                <div style={{fontSize:14,fontWeight:800}}>{F[x.farbe][1]} {x.n} <span style={{color:'#94a3b8',fontWeight:400}}>{x.kunde}</span></div>
+                <div style={{color:F[x.farbe][0],fontSize:13}}>{x.text}</div>
+                {x.mal > 1 && <div style={{color:'#fbbf24',fontSize:13}}>Steht {x.mal}× im Text</div>}
+            </div>
+        ))}
+        {ergebnis.length > 0 && <div style={{color:'#94a3b8',fontSize:12}}>Positionen ohne Auftragsnummer kann die App nicht prüfen. Schau diese selbst an.</div>}
+    </>;
+}
+
+function RechnungenModal({ teams, rechnungen, onClose }) {
+    const [tab, setTab] = useState('offen');
+    const [fehler, setFehler] = useState('');
+    const offen = rechnungen.filter(r => r.status === 'eingereicht'), geprueft = rechnungen.filter(r => r.status !== 'eingereicht');
+    const sortiert = teams.slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    const schalten = async (t) => {
+        const an = !t.rechnungskontrolle;
+        if (!confirm(an ? `Rechnungskontrolle für „${t.name}“ einschalten?\n\nDie Gruppe kann dann nur noch über die App Rechnungen einreichen.` : `Rechnungskontrolle für „${t.name}“ ausschalten?`)) return;
+        setFehler('');
+        try { const { db, doc, updateDoc } = window.FirebaseSDK; await updateDoc(doc(db, 'teams_config', t.id), { rechnungskontrolle: an }); } catch (e) { setFehler(e.message); }
+    };
+    const leer = (t) => <div style={{color:'#94a3b8',fontSize:14,padding:'30px 0',textAlign:'center'}}>{t}</div>;
+    const karten = (l) => l.map(r => <RechnungKarte key={r.id + r.status} r={r}/>);
+    const T = [['offen', `Zu prüfen (${offen.length})`], ['geprueft', 'Geprüft'], ['papier', 'Papierrechnung prüfen'], ['gruppen', 'Gruppen']];
+    return (
+        <div style={{position:'fixed',inset:0,background:'#0f172a',zIndex:400,color:'#fff',display:'flex',flexDirection:'column'}}>
+            <div style={{borderBottom:'1px solid #1e293b',padding:'16px 20px 0'}}><div style={{maxWidth:800,margin:'0 auto'}}>
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                    <div style={{fontSize:20,fontWeight:900}}>Rechnungskontrolle</div>
+                    <button onClick={onClose} aria-label="Schliessen" style={{...reKnopf('#1e293b'),padding:'8px 12px'}}>✕</button>
+                </div>
+                <div style={{display:'flex',flexWrap:'wrap',gap:4,marginTop:10}}>
+                    {T.map(([k, l]) => <button key={k} onClick={() => setTab(k)} style={{background:'none',border:'none',borderBottom:`3px solid ${tab === k ? '#3b82f6' : 'transparent'}`,color:tab === k ? '#fff' : '#94a3b8',fontSize:14,fontWeight:700,padding:'8px 10px',cursor:'pointer'}}>{l}</button>)}
+                </div>
+            </div></div>
+            <div style={{flex:1,overflowY:'auto',padding:20}}><div style={{maxWidth:800,margin:'0 auto',display:'flex',flexDirection:'column',gap:12}}>
+                {tab === 'offen' && (offen.length ? karten(offen) : leer('Keine Rechnungen zu prüfen.'))}
+                {tab === 'geprueft' && (geprueft.length ? karten(geprueft) : leer('Noch keine geprüften Rechnungen.'))}
+                {tab === 'papier' && <PapierPruefung teams={sortiert} rechnungen={rechnungen}/>}
+                {tab === 'gruppen' && <>
+                    <div style={{fontSize:14,lineHeight:1.5}}>Eingeschaltet heisst: Die Gruppe kann nur erledigte, noch nicht verrechnete Aufträge einreichen. Jede Rechnung braucht deine Freigabe.</div>
+                    {fehler && <div role="alert" style={{color:'#f87171',fontSize:13}}>{fehler}</div>}
+                    {sortiert.map(t => (
+                        <div key={t.id} style={{background:'#1e293b',borderRadius:10,padding:'10px 14px',display:'flex',justifyContent:'space-between',alignItems:'center',gap:10}}>
+                            <span style={{fontSize:14,fontWeight:700}}>{t.name}</span>
+                            <button onClick={() => schalten(t)} aria-pressed={!!t.rechnungskontrolle} style={{...reKnopf(t.rechnungskontrolle ? '#15803d' : '#475569'),padding:'8px 14px',fontSize:13}}>{t.rechnungskontrolle ? 'Eingeschaltet' : 'Aus'}</button>
+                        </div>
+                    ))}
+                </>}
+            </div></div>
+        </div>
+    );
+}
+
+// ============================================================
 // MONTEUR BILLING MODAL
 // ============================================================
 function MonteurBillingModal({ team, onClose }) {
@@ -1038,6 +1294,9 @@ function MonteurBillingModal({ team, onClose }) {
     const [selectedIds, setSelectedIds] = useState(new Set());
     const [exporting, setExporting] = useState(false);
     const [successCount, setSuccessCount] = useState(null);
+    const [einreichen, setEinreichen] = useState(null);
+    const kontrolle = team.rechnungskontrolle === true;
+    const rechnungen = useRechnungen(kontrolle ? team.id : undefined);
 
     useEffect(()=>{
         const{db,collection,onSnapshot}=window.FirebaseSDK;
@@ -1046,7 +1305,7 @@ function MonteurBillingModal({ team, onClose }) {
         });
     },[team.id]);
 
-    const doneEntries = useMemo(()=>entries.filter(e=>e.isDone&&!e.monteurBilled).sort((a,b)=>a.deliveryDate>b.deliveryDate?-1:1),[entries]);
+    const doneEntries = useMemo(()=>entries.filter(e=>e.isDone&&!e.monteurBilled&&!(kontrolle&&e.isBilled)).sort((a,b)=>a.deliveryDate>b.deliveryDate?-1:1),[entries,kontrolle]);
     const billedEntries = useMemo(()=>entries.filter(e=>e.monteurBilled).sort((a,b)=>(b.monteurBilledAt||'')>(a.monteurBilledAt||'')?1:-1),[entries]);
     const blockedEntries = useMemo(()=>entries.filter(e=>e.isBlocked).sort((a,b)=>a.deliveryDate>b.deliveryDate?-1:1),[entries]);
 
@@ -1148,8 +1407,8 @@ function MonteurBillingModal({ team, onClose }) {
                         </button>
                     )}
                     {selectedIds.size > 0 && (
-                        <button onClick={markMonteurBilled} style={{background:'#10b981',border:'none',borderRadius:8,padding:'7px 16px',color:'#fff',fontSize:9,fontWeight:900,textTransform:'uppercase',cursor:'pointer',display:'flex',alignItems:'center',gap:6}}>
-                            ✓ Als abgerechnet markieren ({selectedIds.size})
+                        <button onClick={kontrolle?()=>setEinreichen(doneEntries.filter(e=>selectedIds.has(e.id))):markMonteurBilled} style={{background:'#10b981',border:'none',borderRadius:8,padding:'7px 16px',color:'#fff',fontSize:9,fontWeight:900,textTransform:'uppercase',cursor:'pointer',display:'flex',alignItems:'center',gap:6}}>
+                            {kontrolle?'🧾 Rechnung einreichen':'✓ Als abgerechnet markieren'} ({selectedIds.size})
                         </button>
                     )}
                     <button onClick={handlePDFExport} disabled={exporting} style={{background:'rgba(16,185,129,0.15)',border:'1px solid rgba(16,185,129,0.3)',borderRadius:8,padding:'7px 14px',color:'#10b981',fontSize:9,fontWeight:900,textTransform:'uppercase',cursor:'pointer',display:'flex',alignItems:'center',gap:6,opacity:exporting?0.5:1}}>
@@ -1162,7 +1421,10 @@ function MonteurBillingModal({ team, onClose }) {
                     )}
                 </div>
             </div>
+            {einreichen&&<RechnungEinreichen team={team} auswahl={einreichen} entries={entries} onClose={()=>{setEinreichen(null);setSelectedIds(new Set());}}/>}
             <div className="monteur-billing-body">
+                {kontrolle&&<div style={{background:'rgba(59,130,246,0.12)',border:'1px solid rgba(59,130,246,0.4)',borderRadius:12,padding:'12px 14px',color:'#dbeafe',fontSize:14,lineHeight:1.5}}>Wählt unten die Aufträge für eure Rechnung und tippt auf „Rechnung einreichen“. Angenommen werden nur Rechnungen mit Freigabe-Nr. aus dieser App.</div>}
+                {kontrolle&&<MeineRechnungen rechnungen={rechnungen}/>}
                 {doneEntries.length === 0 && billedEntries.length === 0 && blockedEntries.length === 0 && (
                     <div style={{textAlign:'center',padding:60,color:'#475569'}}>
                         <div style={{fontSize:48,marginBottom:12}}>📋</div>
@@ -1262,7 +1524,7 @@ function MonteurBillingModal({ team, onClose }) {
                             {billedEntries.map(e=>(
                                 <div key={e.id} className="monteur-entry-card billed"
                                     style={{borderLeft:`3px solid rgba(168,85,247,0.4)`}}
-                                    onClick={()=>{if(confirm(`"${e.customer}" wieder als nicht abgerechnet markieren?`))unmarkMonteurBilled(e);}}>
+                                    onClick={()=>{if(kontrolle)return;if(confirm(`"${e.customer}" wieder als nicht abgerechnet markieren?`))unmarkMonteurBilled(e);}}>
                                     <div style={{display:'flex',alignItems:'center',gap:12}}>
                                         <div style={{width:22,height:22,borderRadius:6,background:'rgba(168,85,247,0.2)',border:'2px solid rgba(168,85,247,0.4)',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>
                                             <span style={{color:'#a855f7',fontSize:13,fontWeight:900,lineHeight:1}}>✓</span>
@@ -1277,7 +1539,7 @@ function MonteurBillingModal({ team, onClose }) {
                                             {e.memo&&<div style={{color:'#78350f',fontSize:9,fontWeight:700,marginTop:3}}>📝 {e.memo}</div>}
                                             {e.monteurBilledAt&&<div style={{color:'#334155',fontSize:8,marginTop:2}}>Abgerechnet: {formatDate(e.monteurBilledAt)}</div>}
                                         </div>
-                                        <span style={{color:'#334155',fontSize:8,flexShrink:0}}>Klick = Rückbuchen</span>
+                                        {!kontrolle&&<span style={{color:'#334155',fontSize:8,flexShrink:0}}>Klick = Rückbuchen</span>}
                                     </div>
                                 </div>
                             ))}
@@ -1638,7 +1900,9 @@ function CalCard({ e, dayStr, ci, isStart, totalDays, isAdminAccess, toggleDone,
 // ============================================================
 // ADMIN BILLING MODAL
 // ============================================================
-function BillingModal({ teams, onClose }) {
+function BillingModal({ teams, rechnungen, onClose }) {
+    const inRechnung=useMemo(()=>{const m={};rechnungen.filter(r=>r.status!=='zurueckgewiesen').forEach(r=>r.auftraege.forEach(a=>{m[r.teamId+'/'+a.id]=r;}));return m;},[rechnungen]);
+    const reVon=(e)=>inRechnung[e.teamId+'/'+e.id];
     const [allEntries, setAllEntries] = useState([]);
     const [activeTeamTab, setActiveTeamTab] = useState(null);
     const [selectedIds, setSelectedIds] = useState(new Set());
@@ -1668,10 +1932,17 @@ function BillingModal({ teams, onClose }) {
     const totalDone=doneEntries.length;
     const totalBilled=billedEntries.length;
 
-    const toggleSelect=(id)=>setSelectedIds(prev=>{const n=new Set(prev);n.has(id)?n.delete(id):n.add(id);return n;});
-    const selectAll=()=>{if(selectedIds.size===currentTeamDone.length)setSelectedIds(new Set());else setSelectedIds(new Set(currentTeamDone.map(e=>e.id)));};
-    const markBilled=async()=>{const{db,doc,updateDoc}=window.FirebaseSDK;for(const e of currentTeamDone.filter(e=>selectedIds.has(e.id)))await updateDoc(doc(db,`teams_cal_${e.teamId}`,e.id),{isBilled:true,billedAt:new Date().toISOString()});setSelectedIds(new Set());};
-    const unmarkBilled=async(e)=>{const{db,doc,updateDoc}=window.FirebaseSDK;await updateDoc(doc(db,`teams_cal_${e.teamId}`,e.id),{isBilled:false,billedAt:null});};
+    const waehlbar=currentTeamDone.filter(e=>!reVon(e)); // eingereichte Rechnungen werden unter „Rechnungen“ geprüft
+    const toggleSelect=(id)=>waehlbar.some(e=>e.id===id)&&setSelectedIds(prev=>{const n=new Set(prev);n.has(id)?n.delete(id):n.add(id);return n;});
+    const selectAll=()=>{if(selectedIds.size===waehlbar.length)setSelectedIds(new Set());else setSelectedIds(new Set(waehlbar.map(e=>e.id)));};
+    const markBilled=async()=>{const{db,doc,updateDoc}=window.FirebaseSDK;for(const e of waehlbar.filter(e=>selectedIds.has(e.id)))await updateDoc(doc(db,`teams_cal_${e.teamId}`,e.id),{isBilled:true,billedAt:new Date().toISOString()});setSelectedIds(new Set());};
+    const unmarkBilled=async(e)=>{
+        const r=reVon(e);
+        if(r){alert(`Dieser Auftrag gehört zur Rechnung ${r.freigabeNr}. Bitte unter „Rechnungen“ die Freigabe zurücknehmen.`);return;}
+        if(!confirm(`"${e.customer}" wieder als offen markieren?`))return;
+        const{db,doc,updateDoc}=window.FirebaseSDK;const t=teams.find(x=>x.id===e.teamId);
+        await updateDoc(doc(db,`teams_cal_${e.teamId}`,e.id),{isBilled:false,billedAt:null,...(t&&t.rechnungskontrolle?{monteurBilled:false,monteurBilledAt:null}:{})});
+    };
     const deleteEntry=async(e)=>{if(!confirm(`"${e.customer}" löschen?`))return;const{db,doc,deleteDoc}=window.FirebaseSDK;await deleteDoc(doc(db,`teams_cal_${e.teamId}`,e.id));};
     const exportPDF=()=>{const el=document.getElementById('admin-billing-pdf-content');if(!el)return;html2pdf().set({margin:8,filename:`Fertigmontage_${currentTeam?.name||'Export'}_${new Date().toLocaleDateString('de-DE')}.pdf`,image:{type:'jpeg',quality:0.98},html2canvas:{scale:2,useCORS:true,allowTaint:true,backgroundColor:'#ffffff'},jsPDF:{unit:'mm',format:'a4',orientation:'landscape'}}).from(el).save();};
     const pdfEntries=currentTeamDone.filter(e=>selectedIds.size===0||selectedIds.has(e.id));
@@ -1907,7 +2178,8 @@ function BillingModal({ teams, onClose }) {
                                                 <span style={{color:'#fff',fontSize:12,fontWeight:900,textTransform:'uppercase'}}>{e.customer}</span>
                                                 <span style={{color:'#64748b',fontSize:9}}>· {formatDate(e.deliveryDate)}</span>
                                                 {e.auftragsNr&&<div style={{background:'rgba(59,130,246,0.12)',border:'1px solid rgba(59,130,246,0.25)',borderRadius:6,padding:'2px 8px'}}><span style={{color:'#3b82f6',fontSize:10,fontWeight:900,fontFamily:'monospace'}}>#{cleanAuftragsNr(e.auftragsNr)}</span></div>}
-                                                {e.monteurBilled&&<span style={{background:'rgba(16,185,129,0.15)',color:'#10b981',fontSize:8,fontWeight:900,borderRadius:4,padding:'1px 6px'}}>✓ Monteur Abgr.</span>}
+                                                {reVon(e)&&<span style={{background:'rgba(245,158,11,0.15)',color:'#fbbf24',fontSize:10,fontWeight:800,borderRadius:4,padding:'2px 6px'}}>In Rechnung {reVon(e).freigabeNr}, dort prüfen</span>}
+                                                {!reVon(e)&&e.monteurBilled&&<span style={{background:'rgba(16,185,129,0.15)',color:'#10b981',fontSize:8,fontWeight:900,borderRadius:4,padding:'1px 6px'}}>✓ Monteur Abgr.</span>}
                                             </div>
                                             <div style={{color:'#64748b',fontSize:10,marginBottom:e.memo?6:0}}>{e.address}</div>
                                             {e.memo&&<div style={{display:'flex',alignItems:'flex-start',gap:6,background:'rgba(245,158,11,0.08)',border:'1px solid rgba(245,158,11,0.2)',borderLeft:'3px solid #f59e0b',borderRadius:'0 6px 6px 0',padding:'5px 8px',marginTop:4}}><span style={{fontSize:10}}>📝</span><span style={{color:'#fbbf24',fontSize:10,fontWeight:700,lineHeight:1.4}}>{e.memo}</span></div>}
@@ -3413,6 +3685,9 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
     const [deleteCodeInput, setDeleteCodeInput] = useState('');
     const [showGeraete, setShowGeraete] = useState(false);
     const [showNachricht, setShowNachricht] = useState(false);
+    const [showRechnungen, setShowRechnungen] = useState(false);
+    const rechnungen = useRechnungen(null);
+    const reOffen = rechnungen.filter(r=>r.status==='eingereicht').length;
     const [editTeam, setEditTeam] = useState(null);
     const [newTeam, setNewTeam] = useState({ name:'',pin:'',color:'#3b82f6',calTypes:['montage'] });
     const [showBilling, setShowBilling] = useState(false);
@@ -3445,12 +3720,14 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
                     <button onClick={onOpenStandby} style={{background:'linear-gradient(135deg,#fef3c7,#fffbeb)',border:'1px solid #fde68a',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 18px',color:'#92400e',fontSize:isMobile?9:10,fontWeight:800,cursor:'pointer',display:'flex',alignItems:'center',gap:5,flex:isMobile?'1 1 auto':'none',justifyContent:'center'}}><Icon name="archive" size={isMobile?11:14}/>📦 Standby</button>
                     <button onClick={()=>setShowReminders(true)} style={{background:'linear-gradient(135deg,#ef4444,#dc2626)',border:'1px solid #fecaca',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 18px',color:'#fff',fontSize:isMobile?9:10,fontWeight:800,cursor:'pointer',display:'flex',alignItems:'center',gap:5,flex:isMobile?'1 1 auto':'none',justifyContent:'center',boxShadow:'0 4px 14px rgba(239,68,68,0.35)'}}>⚠ Hinweise{reminders.length>0?` (${reminders.length})`:''}</button>
                     <button onClick={()=>setShowBilling(true)} style={{background:'linear-gradient(135deg,#f0fdf4,#dcfce7)',border:'1px solid #86efac',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 18px',color:'#15803d',fontSize:isMobile?9:10,fontWeight:800,cursor:'pointer',display:'flex',alignItems:'center',gap:5,flex:isMobile?'1 1 auto':'none',justifyContent:'center'}}><Icon name="receipt" size={isMobile?11:14}/>💰 {isMobile?'Abrechnung':'Admin Abrechnung'}</button>
+                    <button onClick={()=>setShowRechnungen(true)} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#334155',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>🧾 Rechnungen{reOffen>0&&<span style={{background:'#dc2626',color:'#fff',borderRadius:10,padding:'1px 7px',marginLeft:6}}>{reOffen}</span>}</button>
                     <button onClick={()=>setShowNachricht(true)} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#334155',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>📣 Nachricht</button>
                     <button onClick={()=>setShowGeraete(true)} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#334155',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>📱 Geräte</button>
                     <button onClick={onLogout} style={{background:'#f1f5f9',border:'1px solid #e2e8f0',borderRadius:isMobile?9:12,padding:isMobile?'7px 10px':'9px 16px',color:'#64748b',fontSize:isMobile?9:10,fontWeight:700,cursor:'pointer',flex:isMobile?'1 1 auto':'none'}}>Logout</button>
                 </div>
             </div>
 
+            {showRechnungen && <RechnungenModal teams={teams} rechnungen={rechnungen} onClose={()=>setShowRechnungen(false)}/>}
             {showNachricht && <NachrichtModal teams={teams} onClose={()=>setShowNachricht(false)}/>}
             {showGeraete && <GeraeteModal onClose={()=>setShowGeraete(false)}/>}
             {showReminders && (
@@ -3525,7 +3802,7 @@ function AdminPanel({ teams, onLogout, onSelectTeam, onOpenStandby, onSearch }) 
                 </div>
             </div>
 
-            {showBilling&&<BillingModal teams={teams} onClose={()=>setShowBilling(false)}/>}
+            {showBilling&&<BillingModal teams={teams} rechnungen={rechnungen} onClose={()=>setShowBilling(false)}/>}
 
             {editTeam&&(<div style={{position:'fixed',inset:0,zIndex:50,background:'rgba(15,23,42,0.6)',backdropFilter:'blur(8px)',display:'flex',alignItems:'center',justifyContent:'center',padding:16}}>
                 <div style={{background:'#fff',borderRadius:24,padding:32,width:'100%',maxWidth:420,boxShadow:'0 40px 80px rgba(0,0,0,0.2)'}}>

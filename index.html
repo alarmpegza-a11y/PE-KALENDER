@@ -383,6 +383,13 @@ const getWeekNumber = (d) => { d=new Date(Date.UTC(d.getFullYear(),d.getMonth(),
 const getCalWeekDays = (base) => { const d=new Date(base); const day=d.getDay(); const diff=(day===0)?-6:1-day; const mon=new Date(d.getFullYear(),d.getMonth(),d.getDate()+diff); return Array.from({length:6},(_,i)=>new Date(mon.getFullYear(),mon.getMonth(),mon.getDate()+i)); };
 const toLocalDateStr = (dateObj) => { const y=dateObj.getFullYear(),m=String(dateObj.getMonth()+1).padStart(2,'0'),d=String(dateObj.getDate()).padStart(2,'0'); return `${y}-${m}-${d}`; };
 const daysBetween = (s,e) => { if(!s||!e) return 1; return Math.max(1,Math.round((parseDateSafe(e)-parseDateSafe(s))/86400000)+1); };
+// Datum nur gueltig mit Jahr 2000-2099 (faengt Tippfehler wie 0027 statt 2027 ab)
+const datumOk = (d) => /^20\d\d-\d\d-\d\d/.test(d || '');
+// Fehlertext, wenn Start- oder End-Datum eines Termins nicht stimmt, sonst ''
+const datumFehler = (e) => { const s=(e.deliveryDate||'').substring(0,10), en=(e.endDate||'').substring(0,10); if(!datumOk(s)) return 'Start-Datum stimmt nicht. Bitte das Jahr vierstellig eingeben, z.B. 2027.'; if(en&&!datumOk(en)) return 'End-Datum stimmt nicht. Bitte das Jahr vierstellig eingeben, z.B. 2027.'; if(en&&en<s) return 'End-Datum liegt vor dem Start-Datum. Bitte korrigieren.'; return ''; };
+// Termin mit unmoeglichem End-Datum als Eintages-Termin anzeigen, damit er im Wochenplan sichtbar bleibt.
+// Die Markierung endeFalsch ist nicht aufzaehlbar und wird darum nie mitgespeichert oder mitkopiert.
+const endeBereinigen = (e) => { const s=(e.deliveryDate||'').substring(0,10), en=(e.endDate||'').substring(0,10); if(!en||(datumOk(en)&&en>=s)) return e; const x={...e,endDate:null,isMultiDay:false}; Object.defineProperty(x,'endeFalsch',{value:en,enumerable:false}); return x; };
 const addDaysToStr = (dateStr, n) => { const d = parseDateSafe(dateStr); d.setDate(d.getDate()+n); return toLocalDateStr(d); };
 // Timezone-safe: parse YYYY-MM-DD as local noon to avoid UTC offset issues
 const parseDateSafe = (s) => { if(!s) return new Date(); const p=String(s).substring(0,10); return new Date(p+'T12:00:00'); };
@@ -1981,7 +1988,7 @@ function CalCard({ e, dayStr, ci, isStart, totalDays, isAdminAccess, toggleDone,
 
             <div style={{display:'flex',alignItems:'center',gap:4,marginBottom:3,flexWrap:'wrap'}}>
                 {isStart?(<div style={{fontSize:8,fontWeight:900,letterSpacing:1,textTransform:'uppercase',padding:'1px 5px',background:border,color:'#fff',borderRadius:2,display:'inline-block'}}>{startLabel}</div>):(<div style={{fontSize:8,fontWeight:900,letterSpacing:1,textTransform:'uppercase',padding:'1px 5px',background:border+'bb',color:'#fff',borderRadius:2,display:'inline-block'}}>TAG {dayNumber}</div>)}
-                {e.isMultiDay&&e.endDate&&<div className="multiday-badge" style={{background:border+'33',color:border}}>📅 {totalDays} Tage</div>}
+                {e.endeFalsch&&<div title="End-Datum falsch gespeichert. Bitte Termin bearbeiten." style={{fontSize:8,fontWeight:900,background:'#dc2626',color:'#fff',borderRadius:3,padding:'1px 5px'}}>⚠ END-DATUM FALSCH</div>}{e.isMultiDay&&e.endDate&&<div className="multiday-badge" style={{background:border+'33',color:border}}>📅 {totalDays} Tage</div>}
                 {isProv&&<div style={{fontSize:8,fontWeight:900,background:'#eab308',color:'#fff',borderRadius:3,padding:'1px 5px'}}>⚠ PROV.</div>}
                 {e.isBlocked&&<div style={{fontSize:8,fontWeight:900,background:'#f97316',color:'#fff',borderRadius:3,padding:'1px 5px'}}>🚧 BLOCKIERT</div>}
                 {(e.isDringend||e.isUmbau)&&<div style={{fontSize:8,fontWeight:900,background:'#ef4444',color:'#fff',borderRadius:3,padding:'1px 5px'}}>🚨 DRINGEND</div>}
@@ -2361,6 +2368,8 @@ function CrossTeamCopyModal({ entry, currentTeam, teams, onClose, onCopied }) {
         try {
             const { db, doc, setDoc, deleteDoc } = window.FirebaseSDK;
             const isMultiDay = !!(selectedEndDate && selectedEndDate > selectedDate);
+            const datumProblem = datumFehler({deliveryDate:selectedDate, endDate:selectedEndDate});
+            if (datumProblem) throw new Error(datumProblem);
 
             if (selectedTeam.isMontage) {
                 // ── Ziel = PE-Montage App (Urim) ──
@@ -2843,7 +2852,7 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
     };
     const currentCalConfig = CAL_TYPE_CONFIG[activeCalType]||CAL_TYPE_CONFIG.montage;
 
-    useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;const unsub=onSnapshot(collection(db,`teams_cal_${team.id}`),snap=>{setCalEntries(snap.docs.map(d=>({id:d.id,...d.data()})));});return unsub;},[team.id]);
+    useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;const unsub=onSnapshot(collection(db,`teams_cal_${team.id}`),snap=>{setCalEntries(snap.docs.map(d=>endeBereinigen({id:d.id,...d.data()})));});return unsub;},[team.id]);
     useEffect(()=>{if(!isAdminAccess)return;const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,'standby_items'),snap=>{setStandbyItems(snap.docs.map(d=>({id:d.id,...d.data()})));});},[]);
     // ── Ferien & Monteure live laden ──
     useEffect(()=>{const{db,collection,onSnapshot}=window.FirebaseSDK;return onSnapshot(collection(db,`monteurs_${team.id}_${activeCalType}`),snap=>{setMonteurs(snap.docs.map(d=>({id:d.id,...d.data()})));});},[team.id,activeCalType]);
@@ -3024,6 +3033,7 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
     };
 
     const saveCalEntry=async(entry)=>{
+        const datumProblem=datumFehler(entry); if(datumProblem){alert(datumProblem);return;}
         try{
             const{db,doc,updateDoc}=window.FirebaseSDK;
             const images = Array.isArray(entry.images) ? entry.images : (entry.image ? [entry.image] : []);
@@ -3041,6 +3051,7 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
     };
 
     const saveNewCalEntry=async(entry)=>{
+        const datumProblem=datumFehler(entry); if(datumProblem){alert(datumProblem);return;}
         try{
             const{db,doc,setDoc}=window.FirebaseSDK;const id=`cal-${genId()}`;
             const isMultiDay=!!(entry.endDate&&entry.endDate>entry.deliveryDate);
@@ -3252,7 +3263,7 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
                                             {/* Badge row */}
                                             <div style={{display:'flex',alignItems:'center',gap:5,marginBottom:6,flexWrap:'wrap'}}>
                                                 <span className="mobile-tag-badge" style={{background:border}}>{isStart?sl:`TAG ${dayNum}`}</span>
-                                                {e.isMultiDay&&e.endDate&&<span style={{background:border+'33',color:border,fontSize:8,fontWeight:900,padding:'2px 6px',borderRadius:4}}>📅 {totalD} Tage</span>}
+                                                {e.endeFalsch&&<span style={{background:'#dc2626',color:'#fff',fontSize:8,fontWeight:900,padding:'2px 6px',borderRadius:4}}>⚠ END-DATUM FALSCH</span>}{e.isMultiDay&&e.endDate&&<span style={{background:border+'33',color:border,fontSize:8,fontWeight:900,padding:'2px 6px',borderRadius:4}}>📅 {totalD} Tage</span>}
                                                 {e.isProv&&<span style={{background:'#eab308',color:'#fff',fontSize:8,fontWeight:900,padding:'2px 6px',borderRadius:4}}>⚠ PROV</span>}
                                                 {e.isBlocked&&<span style={{background:'#f97316',color:'#fff',fontSize:8,fontWeight:900,padding:'2px 6px',borderRadius:4}}>🚧 BLOCKIERT</span>}
                                                 {(e.isDringend||e.isUmbau)&&<span style={{background:'#ef4444',color:'#fff',fontSize:8,fontWeight:900,padding:'2px 6px',borderRadius:4}}>🚨 DRINGEND</span>}
@@ -3405,10 +3416,10 @@ function CalendarView({ team, teams=[], onBack, isAdminAccess=false, activeCalTy
                         </div>
                         <div><div style={{color:'#94a3b8',fontSize:8,fontWeight:900,textTransform:'uppercase',letterSpacing:1,marginBottom:4}}>START-Badge Zusatztext</div><input style={{width:'100%',padding:'10px 12px',borderRadius:10,background:'#1e293b',border:'1px solid rgba(255,255,255,0.15)',color:'#fff',fontSize:11,boxSizing:'border-box'}} placeholder="z.B. HAUS WEST" value={editCalEntry.customStartLabel||''} onChange={e=>setEditCalEntry({...editCalEntry,customStartLabel:e.target.value.toUpperCase()})} maxLength={40}/></div>
                         <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:8}}>
-                            <div><div style={{color:'#64748b',fontSize:8,fontWeight:900,textTransform:'uppercase',marginBottom:4}}>Start-Datum</div><input type="date" style={{width:'100%',padding:'10px 12px',borderRadius:10,background:'#1e293b',border:'1px solid rgba(255,255,255,0.1)',color:'#fff',fontSize:11,boxSizing:'border-box'}} value={editCalEntry.deliveryDate?.substring(0,10)||''} onChange={e=>setEditCalEntry({...editCalEntry,deliveryDate:e.target.value})}/></div>
-                            <div><div style={{color:'#f59e0b',fontSize:8,fontWeight:900,textTransform:'uppercase',marginBottom:4}}>End-Datum (optional)</div><input type="date" style={{width:'100%',padding:'10px 12px',borderRadius:10,background:'#1e293b',border:'1px solid rgba(245,158,11,0.3)',color:'#fff',fontSize:11,boxSizing:'border-box'}} value={editCalEntry.endDate?.substring(0,10)||''} min={editCalEntry.deliveryDate?.substring(0,10)||''} onChange={e=>setEditCalEntry({...editCalEntry,endDate:e.target.value})}/></div>
+                            <div><div style={{color:'#64748b',fontSize:8,fontWeight:900,textTransform:'uppercase',marginBottom:4}}>Start-Datum</div><input type="date" style={{width:'100%',padding:'10px 12px',borderRadius:10,background:'#1e293b',border:'1px solid rgba(255,255,255,0.1)',color:'#fff',fontSize:11,boxSizing:'border-box'}} value={editCalEntry.deliveryDate?.substring(0,10)||''} min="2000-01-01" max="2099-12-31" onChange={e=>setEditCalEntry({...editCalEntry,deliveryDate:e.target.value})}/></div>
+                            <div><div style={{color:'#f59e0b',fontSize:8,fontWeight:900,textTransform:'uppercase',marginBottom:4}}>End-Datum (optional)</div><input type="date" style={{width:'100%',padding:'10px 12px',borderRadius:10,background:'#1e293b',border:'1px solid rgba(245,158,11,0.3)',color:'#fff',fontSize:11,boxSizing:'border-box'}} value={editCalEntry.endDate?.substring(0,10)||''} min={editCalEntry.deliveryDate?.substring(0,10)||'2000-01-01'} max="2099-12-31" onChange={e=>setEditCalEntry({...editCalEntry,endDate:e.target.value})}/></div>
                         </div>
-                        {editCalEntry.endDate&&editCalEntry.endDate>editCalEntry.deliveryDate&&<div style={{background:'rgba(245,158,11,0.1)',border:'1px solid rgba(245,158,11,0.3)',borderRadius:8,padding:'8px 12px',fontSize:9,color:'#f59e0b',fontWeight:700}}>📅 {daysBetween(editCalEntry.deliveryDate,editCalEntry.endDate)} Tage</div>}
+                        {(()=>{const o=calEntries.find(x=>x.id===editCalEntry.id);return o&&o.endeFalsch&&!editCalEntry.endDate?<div role="alert" style={{background:'rgba(239,68,68,0.12)',border:'1px solid rgba(239,68,68,0.4)',borderRadius:8,padding:'8px 12px',fontSize:12,color:'#fca5a5',fontWeight:700}}>⚠ Das gespeicherte End-Datum war falsch ({o.endeFalsch}). Bitte End-Datum neu setzen oder leer lassen und speichern.</div>:null;})()}{datumFehler(editCalEntry)&&<div role="alert" style={{background:'rgba(239,68,68,0.12)',border:'1px solid rgba(239,68,68,0.4)',borderRadius:8,padding:'8px 12px',fontSize:12,color:'#fca5a5',fontWeight:700}}>⚠ {datumFehler(editCalEntry)}</div>}{editCalEntry.endDate&&editCalEntry.endDate>editCalEntry.deliveryDate&&<div style={{background:'rgba(245,158,11,0.1)',border:'1px solid rgba(245,158,11,0.3)',borderRadius:8,padding:'8px 12px',fontSize:9,color:'#f59e0b',fontWeight:700}}>📅 {daysBetween(editCalEntry.deliveryDate,editCalEntry.endDate)} Tage</div>}
                         <div style={{background:'rgba(0,0,0,0.2)',borderRadius:12,padding:12,border:'1px solid rgba(255,255,255,0.08)'}}>
                             <MultiImageUpload images={Array.isArray(editCalEntry.images)?editCalEntry.images:(editCalEntry.image?[editCalEntry.image]:[])} onChange={(newImages)=>setEditCalEntry(p=>({...p,images:newImages,image:newImages[0]||null}))} maxImages={10}/>
                         </div>
@@ -4344,7 +4355,8 @@ function VoiceAssistant({ teams, isAdmin, defaultTeam, onNavigate, onCreateEntry
         relevantTeams.forEach(t => {
             (cacheRef.current[t.id] || []).forEach(e => {
                 const start = (e.deliveryDate || '').substring(0,10);
-                const end = (e.endDate || e.deliveryDate || '').substring(0,10) || start;
+                const endRoh = (e.endDate || '').substring(0,10);
+                const end = endRoh && endRoh >= start ? endRoh : start;
                 if (dateStr >= start && dateStr <= end) results.push({ ...e, teamName: t.name, teamObj: t });
             });
         });
